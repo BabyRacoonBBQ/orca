@@ -1,4 +1,4 @@
-import { notifyHostModelCatalogRefreshed } from '@/runtime/native-chat/model-catalogs/host-model-catalog-snapshots'
+import { emitAgentInventoryRefreshed } from './agent-inventory-refresh-events'
 import { isTuiAgent } from '../../../../../shared/agent-launch/catalog/tui-agent-config'
 import { FLOATING_TERMINAL_WORKTREE_ID } from '../../../../../shared/workspace/identity/floating-workspace-id'
 import { filterEnabledTuiAgents } from '../../../../../shared/agent-launch/catalog/tui-agent-selection'
@@ -205,7 +205,7 @@ export function refreshLocalAgentInventory(
           (context?.projectRuntime?.status === 'resolved' &&
             context.projectRuntime.runtime.kind === 'wsl')
         if (options.userInitiated && !isWslContext && result.modelCatalogsExpired !== false) {
-          notifyHostModelCatalogRefreshed({ kind: 'local' })
+          emitAgentInventoryRefreshed({ kind: 'local' })
         }
       }
       return typed

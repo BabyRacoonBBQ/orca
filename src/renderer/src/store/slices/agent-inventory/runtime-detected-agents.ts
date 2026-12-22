@@ -11,7 +11,7 @@ import type { TuiAgent } from '../../../../../shared/agent-launch/catalog/tui-ag
 import { callRuntimeRpc } from '@/runtime/rpc/calls/runtime-rpc-call'
 import { RuntimeRpcCallError } from '@/runtime/rpc/calls/runtime-rpc-result'
 import type { RuntimeClientTarget } from '../../../../../shared/remote-runtime/host-catalog/runtime-client-target'
-import { notifyHostModelCatalogRefreshed } from '@/runtime/native-chat/model-catalogs/host-model-catalog-snapshots'
+import { emitAgentInventoryRefreshed } from './agent-inventory-refresh-events'
 import { getConnectionIdFromState } from '@/lib/workspace/ownership/connection-owner-resolution'
 import { captureRuntimeEnvironmentRequestRevision } from '@/runtime/rpc/environment-revisions/runtime-environment-revision'
 import {
@@ -279,7 +279,7 @@ export const createRuntimeDetectedAgentsSlice: (
           if (runtimeRefreshPromises.get(key) === pending) {
             commitDetection(key, typed, false)
             if (shouldNotifyCatalogs) {
-              notifyHostModelCatalogRefreshed(target)
+              emitAgentInventoryRefreshed(target)
             }
           }
           return typed

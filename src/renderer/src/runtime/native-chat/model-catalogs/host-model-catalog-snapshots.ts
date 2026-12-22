@@ -113,11 +113,6 @@ export function forgetHostModelCatalogSnapshots(
   forgottenListeners.forEach((listener) => listener(hostKey, agents, options))
 }
 
-/** Drop a host's cached model snapshots after a user-initiated agent refresh and notify pickers/chats. */
-export function notifyHostModelCatalogRefreshed(target: RuntimeClientTarget): void {
-  forgetHostModelCatalogSnapshots(target, undefined, { invalidateMenus: true, refreshChats: true })
-}
-
 /** Changes only when this host's catalog for `agent` (or the whole host) is dropped. */
 export function hostModelCatalogAgentGeneration(
   target: RuntimeClientTarget,
