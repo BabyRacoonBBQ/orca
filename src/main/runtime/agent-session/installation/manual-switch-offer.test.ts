@@ -1,4 +1,4 @@
-import { agentJournalSubmissionKey } from '../../../../shared/agent-session/journal/agent-session-journal-item-key'
+import { holdOtherMoves } from './manual-switch-offer.test-fixture'
 import { ClaudeAccountService } from '../../../claude-accounts/service'
 import { claudeStateFile } from '../../../claude-accounts/sign-in/claude-account-folder'
 import { createEmptyRateLimitState } from '../../../../shared/agent-usage/rate-limits/rate-limit-state-factory'
@@ -85,11 +85,14 @@ it('admits only the original desktop once and leaves an idle chat on its exact h
     const { manualSwitchId } = await select(null)
     const [a, b] = await Promise.all([list(manualSwitchId!), list(manualSwitchId!)])
     expect(a).toEqual(b)
-    expect(a).toMatchObject({ action: 'offer', count: 1, liveCount: 1, terminalCount: 0 })
+    expect(a).toMatchObject({ action: 'offer', count: 1, liveCount: 1 })
     if (a.action !== 'offer') {
       throw new Error('missing offer')
     }
     expect(await answer(a.offerId, 'paired:other')).toEqual({ action: 'none' })
+    vi.spyOn(rig.host, 'currentWork').mockRejectedValueOnce(new Error('read failed'))
+    expect(await answer(a.offerId)).toEqual({ action: 'none' })
+    expect(await list(manualSwitchId!)).toEqual(a)
     expect(await Promise.all([answer(a.offerId), answer(a.offerId)])).toEqual([
       { action: 'admitted' },
       { action: 'none' }
@@ -179,17 +182,21 @@ it('returns the desktop receipt before the Claude selection queue settles', asyn
   }
 })
 
-it('moves a counted chat after its turn ends and another terminal opens', async () => {
-  const { home, runtime, select, list, answer } = await fixture(true)
+it('moves all twelve counted chats when the last turn ends while two moves are in progress', async () => {
+  const { home, select, list, answer } = await fixture(true)
   try {
     const first = await select(null)
     await select('other')
     const second = await select(null)
     expect(await list(first.manualSwitchId!)).toEqual({ action: 'none' })
+    const { gate, moved, others } = holdOtherMoves(id)
     const offer = await list(second.manualSwitchId!)
+    expect(offer).toMatchObject({ count: 12 })
     if (offer.action !== 'offer') {
       throw new Error('missing offer')
     }
+    expect(await answer(offer.offerId)).toEqual({ action: 'admitted' })
+    await vi.waitFor(() => expect(moved).toHaveLength(2))
     const active = (await rig.host.currentWork(id))!.activeTurn()!
     await rig.journal().appendItem(
       { provider: 'codex', threadId, turnId: 'work', ordinal: 0 },
@@ -201,20 +208,11 @@ it('moves a counted chat after its turn ends and another terminal opens', async 
       },
       { fence: 1, turnScope: AGENT_JOURNAL_THREAD_SCOPE }
     )
-    const terminal = runtime.getAutomaticSwitchRuntime().adapters.get('codex')!.terminal!
-    let opened: ((id: string) => void) | undefined
-    vi.spyOn(runtime, 'watchPtyChanges').mockImplementation((listener) => {
-      opened = listener
-      return () => {}
-    })
-    terminal.panes = async () => {
-      opened?.('shell')
-      return []
-    }
-    expect(await answer(offer.offerId)).toEqual({ action: 'admitted' })
+    gate.resolve()
     await vi.waitFor(() =>
       expect(rig.store.getRecord(id)?.pendingAccountMove?.accountId).toBeNull()
     )
+    expect(moved).toEqual(others)
   } finally {
     rmSync(home, { recursive: true, force: true })
   }
@@ -231,23 +229,14 @@ it('asks again if a sleeping chat starts before confirmation', async () => {
     if (offer.action !== 'offer') {
       throw new Error('missing offer')
     }
-    const work = await rig.workingSend()
-    await rig.settleAccepted(work, 'work')
-    await rig.journal().appendItem(
-      { provider: 'codex', threadId, turnId: 'work', ordinal: 0 },
-      {
-        kind: 'turn',
-        turnId: 'work',
-        startedAt: HOST_TEST_NOW,
-        userItemId: agentJournalSubmissionKey(work),
-        state: 'running'
-      },
-      {
-        fence: rig.store.requireWritableRecord(id).lease.runtimeFence,
-        turnScope: AGENT_JOURNAL_THREAD_SCOPE
-      }
-    )
+    const release = rig.holdNextStart()
+    const sent = rig.send('go')
+    await vi.waitFor(() => expect(rig.starts).toHaveBeenCalledTimes(2))
     const again = await answer(offer.offerId)
+    release()
+    await vi.waitFor(() => expect(rig.dispatch).toHaveBeenCalled())
+    await rig.settleAccepted(rig.dispatch.mock.calls[0][0].clientMessageId, 'work')
+    await sent.result
     expect(again).toMatchObject({ action: 'offer', count: 1, liveCount: 1 })
     expect(await answer(offer.offerId)).toEqual({ action: 'none' })
     expect(rig.host.agentRunning(id)).toBe(true)

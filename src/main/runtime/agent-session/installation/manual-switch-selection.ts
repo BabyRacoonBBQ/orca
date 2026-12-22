@@ -117,9 +117,12 @@ export function capturePick(
   }
 }
 
-export type Pass = {
-  rows: Map<string, { live: boolean; run?: () => Promise<unknown> }>
-  accepts: (key: string) => boolean
+type Inspect = () => Promise<
+  { key: string; live: boolean; run?: () => Promise<unknown> } | undefined
+>
+export type Batch = {
+  rows: Map<string, Inspect>
+  running?: () => boolean
   release?: () => void
-  deadline: number
+  counts?: (keys: Map<string, string>) => Record<string, number>
 }

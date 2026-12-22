@@ -1,15 +1,13 @@
-import { forEachWithConcurrency } from '../../../../shared/concurrency/map-with-concurrency'
+import { awaitWithinDeadline } from '../../../../shared/concurrency/promise-timeout-fallback'
 import { randomUUID } from 'node:crypto'
 import type { OrcaRuntimeService as Runtime } from '../../orca-runtime'
 import {
   selectionCommits,
   selectionReceipts
 } from '../../../providers/accounts/host-account-mutation-queue'
-import { awaitWithinDeadline } from '../../../../shared/concurrency/promise-timeout-fallback'
 import { manualAccountMovesEnabled } from '../launch/structured-agent-account-route'
-import { capturePick, type Pass, type Pick, type Provider } from './manual-switch-selection'
-import { discoverChats } from './manual-switch-chats'
-import { discoverPanes } from './manual-switch-panes'
+import { capturePick, type Batch, type Pick, type Provider } from './manual-switch-selection'
+import type { discoverChats } from './manual-switch-chats'
 import { loadOrchestrationDbClassIfPresent } from '../../orchestration/db/orchestration-db-class'
 
 type Request = { provider: Provider; accountId: string | null; version: 1 } & (
@@ -20,15 +18,20 @@ type Answer = Awaited<ReturnType<typeof inspect>>
 const none = { action: 'none' } as const
 type Receipt = {
   pick: Pick
+  sessions: typeof discoverChats
   owner?: string
   listing?: Promise<Answer>
-  offer?: { id: string; keys: Set<string>; liveCount: number }
+  offer?: { id: string; keys: Map<string, string>; liveCount: number }
   expires: number
   timer: NodeJS.Timeout
 }
 const selections = new WeakMap<Runtime, Map<Provider, Receipt>>()
 
-export function watchSelectionReceipts(runtime: Runtime, store: object) {
+export function watchSelectionReceipts(
+  runtime: Runtime,
+  store: object,
+  sessions: typeof discoverChats
+) {
   const active = new Map<Provider, Receipt>()
   selections.set(runtime, active)
   selectionCommits.set(store, (provider, accountId, repeat, result) => {
@@ -39,7 +42,7 @@ export function watchSelectionReceipts(runtime: Runtime, store: object) {
     try {
       const pick = capturePick(runtime, provider, accountId, repeat)
       const timer = setTimeout(() => pick.controller.abort(), 300_000).unref()
-      const receipt: Receipt = { pick, timer, expires: Date.now() + 300_000 }
+      const receipt: Receipt = { pick, sessions, timer, expires: Date.now() + 300_000 }
       active.set(provider, receipt)
       pick.signal.onabort = () => {
         clearTimeout(receipt.timer)
@@ -58,50 +61,96 @@ export function watchSelectionReceipts(runtime: Runtime, store: object) {
   })
 }
 
-async function discover(pick: Pick, pass: Pass) {
-  if (!pick.runtime.openedOrchestrationDb()) {
+function execute(pick: Pick, batch: Batch, keys: Map<string, string>) {
+  const started = Promise.withResolvers<boolean>()
+  const queue = [...batch.rows]
+  const count = queue.length
+  let next = 0
+  async function worker() {
+    while (next < queue.length) {
+      const index = next++
+      const [id, inspect] = queue[index]
+      try {
+        const row = pick.current() && (await inspect())
+        if (!row || row.key !== keys.get(id) || !pick.current()) {
+          continue
+        }
+        if (row.run) {
+          started.resolve(true)
+          const result = await row.run()
+          console.info('[accounts] Session move result', result)
+          if (result !== 'send-in-progress') {
+            continue
+          }
+        }
+        if (index < count) {
+          queue.push([id, inspect])
+        }
+      } catch (error) {
+        console.warn('[accounts] Session move failed', error)
+      }
+    }
+  }
+  void Promise.all([worker(), worker()]).finally(() => {
+    started.resolve(false)
+    batch.release?.()
+  })
+  return started.promise
+}
+
+async function discover({ pick, sessions }: Receipt, batch: Batch, previous: Receipt['offer']) {
+  const { runtime } = pick
+  if (!runtime.openedOrchestrationDb()) {
     await loadOrchestrationDbClassIfPresent({})
-    pick.runtime.getExistingOrchestrationDbForReceipts()
+    runtime.getExistingOrchestrationDbForReceipts()
   }
   if (!(await pick.credentials()) || !pick.current()) {
     return
   }
-  await discoverChats(pick, pass)
-  if (pick.current() && !pick.repeat) {
-    await discoverPanes(pick, pass)
+  await sessions(pick, batch, previous?.keys)
+  if (previous && (previous.liveCount || !batch.running?.())) {
+    return { keys: previous.keys, liveCount: 0 }
   }
-}
-
-function execute(pick: Pick, pass: Pass) {
-  return forEachWithConcurrency([...pass.rows.values()], 2, async ({ run }) => {
-    if (run && pick.current()) {
-      await run().then(
-        (result) => console.info('[accounts] Session move result', result),
-        (error) => console.warn('[accounts] Session move failed', error)
-      )
+  const keys = new Map<string, string>()
+  let liveCount = 0
+  for (const [id, check] of batch.rows) {
+    if (!pick.current()) {
+      return
     }
-  }).finally(pass.release)
+    const row = await check()
+    if (row && (!previous || previous.keys.get(id) === row.key)) {
+      keys.set(id, row.key)
+      liveCount += Number(row.live)
+    }
+  }
+  return { keys, liveCount }
 }
 
 async function inspect(receipt: Receipt) {
   const { pick, offer: previous } = receipt
+  const batch: Batch = { rows: new Map() }
+  const listing = receipt.listing
   receipt.offer = undefined
-  const pass: Pass = {
-    rows: new Map(),
-    accepts: (key) => !previous || previous.keys.has(key),
-    deadline: previous ? Date.now() + 300_000 : receipt.expires
+  if (previous) {
+    clearTimeout(receipt.timer)
+    receipt.timer = setTimeout(() => pick.controller.abort(), 300_000).unref()
   }
+  const deadline = previous ? Date.now() + 300_000 : receipt.expires
+  let executing = false
   try {
-    const scan = await awaitWithinDeadline(discover(pick, pass), pass.deadline, Date.now)
-    if (!scan.ok || !pick.current() || !pass.rows.size) {
+    const scan = await awaitWithinDeadline(discover(receipt, batch, previous), deadline, Date.now)
+    if (!scan.ok || !scan.value?.keys.size || !pick.current()) {
       return none
     }
-    const keys = new Set(pass.rows.keys())
-    const liveCount = [...pass.rows.values()].filter((row) => row.live).length
-    const terminalCount = [...keys].filter((key) => key.startsWith('pane:')).length
-    if (previous && (previous.liveCount || !liveCount)) {
-      void execute(pick, pass).catch((error) => console.warn('[accounts] Move interrupted', error))
-      pass.release = undefined
+    const { keys, liveCount } = scan.value
+    if (previous && !liveCount) {
+      executing = true
+      const start = await awaitWithinDeadline(execute(pick, batch, keys), deadline, Date.now)
+      if (!start.ok || !start.value) {
+        return none
+      }
+      clearTimeout(receipt.timer)
+      receipt.expires = 0
       return { action: 'admitted' } as const
     }
     const offerId = randomUUID()
@@ -109,15 +158,15 @@ async function inspect(receipt: Receipt) {
     clearTimeout(receipt.timer)
     receipt.timer = setTimeout(() => pick.controller.abort(), 300_000).unref()
     receipt.expires = Date.now() + 300_000
-    const counts = { count: pass.rows.size, liveCount, terminalCount }
+    const counts = { count: keys.size, liveCount, ...batch.counts?.(keys) }
     return { action: 'offer', offerId, accountLabel: pick.accountLabel, ...counts } as const
-  } catch (error) {
-    console.warn('[accounts] Cannot verify session move', error)
-    return none
   } finally {
-    pass.release?.()
-    if (!receipt.offer) {
-      receipt.listing = undefined
+    if (!executing) {
+      batch.release?.()
+    }
+    if (!receipt.offer && receipt.expires) {
+      receipt.offer = previous
+      receipt.listing = previous ? listing : undefined
     }
   }
 }
@@ -146,7 +195,5 @@ export async function manualSwitch(
   if (receipt.offer?.id !== params.offerId) {
     return none
   }
-  clearTimeout(receipt.timer)
-  receipt.expires = 0
   return (receipt.listing = inspect(receipt))
 }

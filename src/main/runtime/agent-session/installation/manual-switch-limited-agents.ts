@@ -1,4 +1,4 @@
-import type { scanAutomaticPaneHolders } from '../../session-lifecycle/projection/automatic-pane-holders'
+import { discoverChats } from './manual-switch-chats'
 import { watchSelectionReceipts } from './manual-switch-offer'
 import { readWorkerPresence } from '../../orchestration/db/worker-presence/worker-presence-store'
 import { presenceReportId } from '../../orchestration/workers/turn-stops/worker-turn-stop-report'
@@ -22,12 +22,11 @@ import { isOwnerFiled } from '../../terminal/records/pty-audience'
 
 type Selection = { provider: limited.SwitchProvider; accountId: string | null }
 type Choice = { switchedAt: number; cutIds?: string[] }
-export function stoppedTerminals(
+async function stoppedTerminals(
   runtime: Runtime,
   provider: limited.SwitchProvider,
   switchedAt: number,
-  current: () => boolean,
-  inventory: Awaited<ReturnType<typeof scanAutomaticPaneHolders>>
+  current: () => boolean
 ) {
   const { adapters, paneMover, readCooldowns } = runtime.getAutomaticSwitchRuntime()
   const adapter = adapters.get(provider)!
@@ -36,8 +35,8 @@ export function stoppedTerminals(
   const idle = movePane.isAgentPaneIdlePhase
   const readHookRow = (key: string) => transitions.latestRow(key)
   const phaseOf = (key: string) => transitions.phaseOf(key)
-  const { panes, snapshot } = inventory
-  const target = snapshot.target
+  const target = terminal.hostAccount()
+  const { panes, snapshot } = await paneMover.holders.scan(provider, terminal, target)
   return (current() ? panes : []).flatMap((pane) => {
     const { paneKey, pty, session } = pane
     const row = readHookRow(paneKey)
@@ -77,7 +76,6 @@ export function stoppedTerminals(
     return [
       {
         id: paneKey,
-        dispatchId: worker.dispatchId,
         workspaceId: pty.worktreeId,
         title: row.prompt?.trim(),
         source: source ?? null,
@@ -227,15 +225,13 @@ export async function usageLimitedAgents(
     return result
   }
   const changed = choice ? new Set<string | null>() : undefined
+  const { changedPtys } = paneMover.holders
   const off = changed && runtime.watchPtyChanges((id) => changed.add(id))
   try {
-    const inventory = await paneMover.holders.scan(
-      provider,
-      adapter.terminal,
-      adapter.terminal.hostAccount(),
-      changed
-    )
-    const panes = stoppedTerminals(runtime, provider, switchedAt, current, inventory)
+    if (changed) {
+      changedPtys.set(provider, changed)
+    }
+    const panes = await stoppedTerminals(runtime, provider, switchedAt, current)
     if (!current()) {
       return result
     }
@@ -276,6 +272,9 @@ export async function usageLimitedAgents(
     return result
   } finally {
     off?.()
+    if (changed && changedPtys.get(provider) === changed) {
+      changedPtys.delete(provider)
+    }
     changed?.add(null)
   }
 }
@@ -284,7 +283,7 @@ export function watchManualAccountSwitches(runtime: Runtime, store: RuntimeStore
   if (!store) {
     return
   }
-  watchSelectionReceipts(runtime, store)
+  watchSelectionReceipts(runtime, store, discoverChats)
   host.manualHostSelections.set(store, (provider, accountId) => {
     const settings = store.getSettings()
     const switchedAt = settings.automaticAccountSwitchFloors?.[provider]

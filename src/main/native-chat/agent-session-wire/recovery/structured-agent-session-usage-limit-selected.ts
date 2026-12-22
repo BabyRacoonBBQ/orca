@@ -93,6 +93,11 @@ export class SelectedAccountChats {
     }
   }
 
+  async prepare(ids: string[]) {
+    await this.context.cold.readUnread(ids)
+    this.context.holds.beginPass(this.context.deps.now())
+  }
+
   async list(
     provider: string,
     switchedAt: number,
@@ -102,8 +107,9 @@ export class SelectedAccountChats {
   ) {
     const { deps, cold, activeCut, holds } = this.context
     const open = discovery?.ids ?? this.open(provider)
-    await cold.readUnread(open)
-    holds.beginPass(deps.now())
+    if (!discovery) {
+      await this.prepare(open)
+    }
     const chats: NonNullable<ReturnType<SelectedAccountChats['row']>>[] = []
     for (const id of open) {
       if (!current()) {

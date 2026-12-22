@@ -170,6 +170,7 @@ export function noteHolderSnapshotPtyExited(
 }
 
 export class AutomaticPaneHolderStore {
+  readonly changedPtys = new Map<AutomaticSwitchProvider, Set<string | null>>()
   private readonly byProvider = new Map<AutomaticSwitchProvider, AutomaticPaneHolderSnapshot>()
   private readonly inFlightScanByProvider = new Map<
     AutomaticSwitchProvider,
@@ -218,15 +219,16 @@ export class AutomaticPaneHolderStore {
   async scan(
     provider: AutomaticSwitchProvider,
     terminal: AutomaticSwitchTerminalAdapter,
-    target: string | null,
-    changed?: Set<string | null>
+    target: string | null
   ) {
     const existing = this.inFlightScanByProvider.get(provider)
-    if (!changed && existing?.target === target) {
+    if (existing?.target === target) {
       return existing.promise
     }
+    const changed = this.changedPtys.get(provider)
     if (changed) {
       this.byProvider.delete(provider)
+      changed.clear()
     }
     this.activeScans += 1
     const promise = scanAutomaticPaneHolders(terminal, target)
@@ -236,7 +238,7 @@ export class AutomaticPaneHolderStore {
             noteHolderSnapshotPtyExited(result.snapshot, ptyId)
           }
           if (result.snapshot.ptyIds.size > 0) {
-            result.snapshot.changedPtys = changed
+            result.snapshot.changedPtys = this.changedPtys.get(provider)
             this.byProvider.set(provider, result.snapshot)
           } else {
             this.byProvider.delete(provider)
@@ -271,10 +273,7 @@ export class AutomaticPaneHolderStore {
     if (verdict !== 'rescan') {
       return verdict === 'shared'
     }
-    const tracked = this.byProvider.get(provider)?.changedPtys
-    const changed = tracked?.has(null) ? undefined : tracked
-    changed?.clear()
-    const { snapshot } = await this.scan(provider, terminal, target, changed)
+    const { snapshot } = await this.scan(provider, terminal, target)
     return (snapshot.holders.get(sessionId) ?? 0) > 1
   }
 }

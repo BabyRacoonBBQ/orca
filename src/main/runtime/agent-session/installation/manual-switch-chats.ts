@@ -20,19 +20,19 @@ import { structuredChatHasActiveDispatch } from '../../orchestration/terminal-au
 import { isOwnerFiled } from '../../terminal/records/pty-audience'
 import { pendingAccountMove, provenAccountId } from '../records/agent-session-account-move'
 import { selectedAccountRoom } from './switch-target-hold'
-import type { Pass, Pick } from './manual-switch-selection'
+import type { Batch, Pick } from './manual-switch-selection'
 
-export async function discoverChats(pick: Pick, pass: Pass) {
-  const { runtime, host, provider, current, accountId, auto, switchedAt, signal, repeat } = pick
+export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<string, string>) {
+  const { runtime, host, provider, current, accountId, auto, signal, repeat } = pick
   if (!host || (provider === 'codex' && !runtime.getAutomaticSwitchRuntime().canNameCodex())) {
     return
   }
+  const { rows } = batch
   const { store } = host.deps
-  const starting = new Set(host.startingSessionIds())
   const canonical = createChatOrcaSessionIdResolver()
-  const open = new Map(openUsageLimitChats(store).map((id) => [canonical(id), id]))
+  const ids =
+    counted?.keys() ?? new Map(openUsageLimitChats(store).map((id) => [canonical(id), id])).values()
   const owner = (id: string) => chatMoveAssignment(runtime.openedOrchestrationDb(), id)
-  const keys = new Map<string, string>()
   const keyFor = (id: string) => {
     const record = store.getRecord(id)
     const source = record && provenAccountId(record)
@@ -46,8 +46,7 @@ export async function discoverChats(pick: Pick, pass: Pass) {
       !record.providerHandleChain.at(-1)?.handle.nativeId ||
       !hostCanStartRecord(host.deps, record) ||
       record.conversationCommand ||
-      host.deps.ephemeralSession?.(id) ||
-      starting.has(id)
+      host.deps.ephemeralSession?.(id)
     ) {
       return
     }
@@ -62,39 +61,36 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     const worker = owner(id)
     return worker !== false && JSON.stringify([id, record.location.workspaceId, from, worker])
   }
-  for (const id of open.values()) {
-    const key = keyFor(id)
-    if (key && pass.accepts(key)) {
-      keys.set(id, key)
-    }
-  }
-  if (!keys.size) {
-    return
-  }
   const selected = host.usageLimitContinue.selected
+  let room: ReturnType<typeof quotaCheck> | undefined
   const assignment = (id: string) => [owner(id)]
-  const reserved = new Set<string>()
-  const cuts = await selected.list(provider, switchedAt, current, assignment, {
-    ids: [...keys.keys()],
-    reserved,
-    auto: auto || repeat
-  })
-  const usable = cuts.length && (await quotaCheck(pick))
-  if (usable) {
-    const cutIds = new Set<string>()
-    for (const { cutId, source, eligible, id, model } of cuts) {
-      if (!eligible || keyFor(id) !== keys.get(id) || !usable(source, model)) {
-        continue
-      }
-      const run = cutIds.size
-        ? undefined
-        : () => selected.enqueue({ provider, switchedAt, current, assignment, usable, cutIds })
-      cutIds.add(cutId)
-      pass.rows.set(keys.get(id)!, { live: false, run })
+  const inspect = async (id: string, listed?: string) => {
+    const open = () => current() && isUsageLimitChatOpen(store, id)
+    const key = open() && (listed ?? keyFor(id))
+    if (!key || (counted && counted.get(id) !== key)) {
+      return
     }
-  }
-  for (const [id, key] of keys) {
-    if (!current()) {
+    const waiting = { key, live: true }
+    if (host.reads.agentStarting(id) || host.reads.startWindingDown(id)) {
+      return waiting
+    }
+    const reserved = new Set<string>()
+    const switchedAt = Date.now()
+    const [cut] = await selected.list(provider, switchedAt, current, assignment, {
+      ids: [id],
+      reserved,
+      auto: auto || repeat
+    })
+    if (reserved.size) {
+      const usable = cut?.eligible && (await (room ??= quotaCheck(pick)))
+      if (usable && usable(cut.source, cut.model) && keyFor(id) === key) {
+        const cutIds = new Set([cut.cutId])
+        return {
+          key,
+          live: false,
+          run: () => selected.enqueue({ provider, switchedAt, current, assignment, usable, cutIds })
+        }
+      }
       return
     }
     const record = store.getRecord(id)
@@ -102,7 +98,6 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     const writer = session?.child
     if (
       !record ||
-      reserved.has(id) ||
       moving.has(session?.journal ?? record) ||
       session?.restartResume ||
       session?.restartSelection ||
@@ -114,7 +109,7 @@ export async function discoverChats(pick: Pick, pass: Pass) {
           writer.fence !== record.lease.runtimeFence
         : record.lease.claimStatus !== 'released' || record.lease.ownerProcess)
     ) {
-      continue
+      return
     }
     const work = session && (await host.currentWork(id))
     const active = work?.activeTurn()
@@ -124,7 +119,7 @@ export async function discoverChats(pick: Pick, pass: Pass) {
       (active && (!userItemId || !writer)) ||
       !!work?.working() !== !!active
     ) {
-      continue
+      return waiting
     }
     const turn =
       active && userItemId && work
@@ -132,12 +127,12 @@ export async function discoverChats(pick: Pick, pass: Pass) {
         : undefined
     const queue = session && (await captureMoveQueue(session.journal))
     if (queue && (queue.pending || queue.floor || queue.pauses.length)) {
-      continue
+      return queue.pending ? waiting : undefined
     }
-    pass.rows.set(key, {
+    return {
+      key,
       live: !!writer,
       run: async () => {
-        const open = () => current() && isUsageLimitChatOpen(store, id)
         if (!open() || keyFor(id) !== key || host.moveSession(id) !== session) {
           return 'superseded'
         }
@@ -163,9 +158,24 @@ export async function discoverChats(pick: Pick, pass: Pass) {
             availability: new Map([[accountId, 'available']])
           }
         })
+        if (result.outcome === 'refused' && result.reason === 'send-in-progress') {
+          return 'send-in-progress'
+        }
         return result.outcome === 'interrupted-unconfirmed' ? 'may have continued' : result.outcome
       }
-    })
+    }
+  }
+  for (const id of ids) {
+    const listed = counted ? undefined : keyFor(id)
+    if (counted || listed) {
+      rows.set(id, () => inspect(id, listed || undefined))
+    }
+  }
+  if (rows.size) {
+    await selected.prepare(counted ? [] : [...rows.keys()])
+    batch.running = () =>
+      host.startingSessionIds().some((id) => rows.has(id)) ||
+      Array.from(rows.keys()).some((id) => host.agentRunning(id))
   }
 }
 

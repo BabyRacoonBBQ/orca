@@ -32,7 +32,7 @@ export type ManualPaneMove = {
   source: string | null
   dispatchId: string | null
   incarnationId: string
-  move: (moveDeadline?: number) => Promise<ManualPaneResult>
+  move: () => Promise<ManualPaneResult>
 }
 
 type Probe = {
@@ -57,8 +57,7 @@ export async function inspectManualPaneMove(input: Probe): Promise<Refusal | Man
 }
 
 async function probe(input: Probe): Promise<Refusal | ManualPaneMove> {
-  const { runtime, mover, terminal, pane, holders, target, isCurrent } = input
-  let deadline = input.deadline
+  const { runtime, mover, terminal, pane, holders, target, deadline, isCurrent } = input
   const { agent, pty, paneKey } = pane
   const { ptyId, incarnationId, worktreeId } = pty
   if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') {
@@ -171,7 +170,7 @@ async function probe(input: Probe): Promise<Refusal | ManualPaneMove> {
     source,
     incarnationId,
     dispatchId: worker.dispatchId,
-    async move(moveDeadline = input.deadline): Promise<ManualPaneResult> {
+    async move(): Promise<ManualPaneResult> {
       const failure = (reason: string, stopped = false): ManualPaneResult => ({
         stage: stopped ? 'stopped' : 'untouched',
         prompt: 'none',
@@ -181,7 +180,6 @@ async function probe(input: Probe): Promise<Refusal | ManualPaneMove> {
         return failure('already_consumed')
       }
       consumed = true
-      deadline = moveDeadline
       try {
         const stale = beforeStop()
         if (stale || !worker.eligible()) {
