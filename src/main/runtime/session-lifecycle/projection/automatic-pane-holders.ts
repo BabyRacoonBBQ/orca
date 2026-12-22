@@ -271,7 +271,10 @@ export class AutomaticPaneHolderStore {
     if (verdict !== 'rescan') {
       return verdict === 'shared'
     }
-    const { snapshot } = await this.scan(provider, terminal, target)
+    const tracked = this.byProvider.get(provider)?.changedPtys
+    const changed = tracked?.has(null) ? undefined : tracked
+    changed?.clear()
+    const { snapshot } = await this.scan(provider, terminal, target, changed)
     return (snapshot.holders.get(sessionId) ?? 0) > 1
   }
 }

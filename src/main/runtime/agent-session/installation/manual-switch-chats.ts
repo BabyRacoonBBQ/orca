@@ -32,8 +32,10 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     return
   }
   const { store } = host.deps
+  const revision = store.senderIdentityRevision()
+  pass.valid = () => current() && revision === store.senderIdentityRevision()
   const starting = new Set(host.startingSessionIds())
-  const canonical = createChatOrcaSessionIdResolver(store)
+  const canonical = createChatOrcaSessionIdResolver()
   const open = new Map(openUsageLimitChats(store).map((id) => [canonical(id), id]))
   const ids = [...open.values()].filter((id) => {
     const record = store.getRecord(id)
@@ -71,7 +73,7 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     }
     const { namedAccount } =
       await import('../../../codex-accounts/runtime-home/routing/named-codex-launch-home')
-    namedAccount({ codexManagedAccounts: pick.settings.codexManagedAccounts ?? [] }, accountId)
+    namedAccount({ codexManagedAccounts: pick.codexManagedAccounts }, accountId)
   }
   const selected = host.usageLimitContinue.selected
   const owner = (id: string) => chatMoveAssignment(runtime.openedOrchestrationDb(), id)
@@ -97,7 +99,7 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     }
     const cutIds = new Set<string>()
     for (const cut of cuts) {
-      if (!cut.eligible || !usable(cut.source, cut.model)) {
+      if (!cut.eligible || owner(cut.id) === false || !usable(cut.source, cut.model)) {
         continue
       }
       const run = cutIds.size
@@ -112,7 +114,7 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     }
   }
   for (const id of ids) {
-    if (!current() || Date.now() >= deadline) {
+    if (!current()) {
       return
     }
     const record = store.getRecord(id)
@@ -139,6 +141,7 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     if (worker === false) {
       continue
     }
+    const cursor = session?.journal.cursor().sequence
     const work = session && (await host.currentWork(id))
     const active = work?.activeTurn()
     const userItemId = active && readAgentJournalTurn(active.item.body)?.userItemId
@@ -163,18 +166,15 @@ export async function discoverChats(pick: Pick, pass: Pass) {
       continue
     }
     const child = writer ? { generation: writer.generation, fence: writer.fence } : undefined
-    const proof = [
-      moveAuthority(record),
-      record.lastTurn,
-      record.rewind,
-      child,
-      worker,
-      turn,
-      active?.item.revision,
-      queue
-    ]
+    const history = [moveAuthority(record), record.lastTurn, record.rewind]
+    const proof = [history, child, worker, turn, active?.item.revision, queue]
     pass.rows.set(id, {
       proof,
+      valid: () =>
+        host.moveSession(id) === session &&
+        session?.journal.cursor().sequence === cursor &&
+        isDeepStrictEqual(worker, owner(id)) &&
+        isDeepStrictEqual(moveAuthority(record), moveAuthority(store.getRecord(id))),
       live: !!writer,
       run: async () => {
         const open = () => current() && isUsageLimitChatOpen(store, id)

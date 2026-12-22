@@ -45,15 +45,7 @@ export function watchSelectionReceipts(runtime: Runtime, store: object) {
       const pick = capturePick(runtime, provider, accountId, repeat)
       const receipt: Receipt = { pick }
       active.set(provider, receipt)
-      pick.signal.addEventListener(
-        'abort',
-        () => {
-          if (active.get(provider) === receipt) {
-            active.delete(provider)
-          }
-        },
-        { once: true }
-      )
+      pick.signal.onabort = () => active.delete(provider)
       selectionReceipts.set(result, (owner, id) => {
         if (id !== accountId || receipt.owner || !pick.current()) {
           return
@@ -83,7 +75,7 @@ async function discover(pick: Pick, pass: Pass) {
 
 function execute(pick: Pick, pass: Pass) {
   return forEachWithConcurrency([...pass.rows.values()], 2, async ({ run }) => {
-    if (run && pick.current() && Date.now() < pick.deadline) {
+    if (run && pick.current()) {
       await run().then(
         (result) => console.info('[accounts] Session move result', result),
         (error) => console.warn('[accounts] Session move failed', error)
@@ -105,6 +97,9 @@ async function inspect(receipt: Receipt, confirm: boolean): Promise<Answer> {
     let liveCount = 0
     let terminalCount = 0
     for (const [key, row] of pass.rows) {
+      if (row.valid && !row.valid()) {
+        return none
+      }
       proof.set(key, [row.live, row.proof])
       liveCount += Number(row.live)
       terminalCount += Number(key.startsWith('pane:'))
@@ -118,15 +113,12 @@ async function inspect(receipt: Receipt, confirm: boolean): Promise<Answer> {
       return { action: 'admitted' }
     }
     const offerId = randomUUID()
-    receipt.offer = { id: offerId, proof }
-    return {
-      action: 'offer',
-      offerId,
-      accountLabel: pick.accountLabel,
-      count: proof.size,
-      liveCount,
-      terminalCount
-    }
+    receipt.offer = { id: offerId, proof: structuredClone(proof) }
+    const counts = { count: proof.size, liveCount, terminalCount }
+    return { action: 'offer', offerId, accountLabel: pick.accountLabel, ...counts }
+  } catch (error) {
+    console.warn('[accounts] Cannot verify session move', error)
+    return none
   } finally {
     if (!admitted) {
       pass.release()
@@ -134,7 +126,7 @@ async function inspect(receipt: Receipt, confirm: boolean): Promise<Answer> {
   }
 }
 
-export function manualSwitch(
+export async function manualSwitch(
   runtime: Runtime,
   owner: string | undefined,
   params: {
@@ -152,16 +144,15 @@ export function manualSwitch(
     receipt.pick.accountId !== params.accountId ||
     !receipt.pick.current()
   ) {
-    return Promise.resolve(none)
+    return none
   }
   if ('manualSwitchId' in params) {
-    if (receipt.pick.manualSwitchId !== params.manualSwitchId) {
-      return Promise.resolve(none)
-    }
-    return (receipt.listing ??= inspect(receipt, false))
+    return receipt.pick.manualSwitchId === params.manualSwitchId
+      ? (receipt.listing ??= inspect(receipt, false))
+      : none
   }
   if (receipt.offer?.id !== params.offerId) {
-    return Promise.resolve(none)
+    return none
   }
   receipt.consumed = true
   return inspect(receipt, true)

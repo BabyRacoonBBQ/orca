@@ -10,12 +10,12 @@ export async function discoverPanes(pick: Pick, pass: Pass) {
   }
   const { paneMover: mover } = runtime.getAutomaticSwitchRuntime()
   const changed = new Set<string | null>()
-  const off = runtime.watchPtyChanges((id) => changed.add(id))
-  pass.release = off
-  pass.valid = () => current() && !changed.size
+  pass.release = runtime.watchPtyChanges((id) => changed.add(id))
+  const valid = pass.valid
+  pass.valid = () => valid() && !changed.size
   const { panes, snapshot: holders } = await scanAutomaticPaneHolders(terminal, target)
   for (const pane of panes) {
-    if (!pass.valid() || Date.now() >= deadline) {
+    if (!pass.valid()) {
       return
     }
     const { paneKey, session, pty } = pane
@@ -41,7 +41,7 @@ export async function discoverPanes(pick: Pick, pass: Pass) {
       holders,
       target,
       deadline,
-      isCurrent: current
+      isCurrent: () => current() && !limited()
     })
     if ('reason' in result) {
       continue
@@ -49,30 +49,19 @@ export async function discoverPanes(pick: Pick, pass: Pass) {
     const dispatch =
       result.dispatchId &&
       runtime.openedOrchestrationDb()?.getDispatchContextById(result.dispatchId)
+    const { source, incarnationId, dispatchId, busy } = result
+    const worker = [dispatchId, dispatch && dispatch.consumer_generation]
+    const identity = [pty.ptyId, pty.worktreeId, session, source, incarnationId]
     pass.rows.set(`pane:${paneKey}`, {
       live: true,
-      proof: [
-        pty.ptyId,
-        pty.worktreeId,
-        session,
-        result.source,
-        result.incarnationId,
-        result.dispatchId,
-        dispatch && dispatch.consumer_generation,
-        result.busy,
-        row?.stateStartedAt
-      ],
+      proof: [identity, worker, busy, row?.stateStartedAt],
       run: async () => {
         if (limited() || changed.has(null) || changed.has(pty.ptyId)) {
           return 'superseded'
         }
         const moved = await result.move()
-        return [
-          moved.stage,
-          moved.prompt,
-          moved.reason,
-          moved.stage === 'moved' && moved.keptOldAccount
-        ]
+        const { stage, prompt, reason } = moved
+        return { stage, prompt, reason, kept: stage === 'moved' && moved.keptOldAccount }
       }
     })
   }

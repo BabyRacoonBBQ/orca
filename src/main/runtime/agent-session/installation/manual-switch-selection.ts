@@ -1,3 +1,9 @@
+import { isHostStoppingOrShuttingDown } from '../../../startup/quit/host-shutdown-state'
+import {
+  codexAuthIdentityCurrent,
+  codexReplayAuthEpochForHome
+} from '../../../codex/structured/launch/codex-auth-epoch'
+import { getSystemCodexHomePath } from '../../../codex/configuration/homes/codex-home-paths'
 import { randomUUID } from 'node:crypto'
 import type { OrcaRuntimeService as Runtime } from '../../orca-runtime'
 import { getStructuredAgentSessionHost } from '../../../native-chat/agent-session-wire/host/structured-agent-session-registry'
@@ -26,6 +32,13 @@ export function capturePick(
   const auto = settings.automaticAccountSwitching === true
   const roster =
     provider === 'claude' ? settings.claudeManagedAccounts : settings.codexManagedAccounts
+  const codexManagedAccounts = settings.codexManagedAccounts ?? []
+  const home =
+    provider === 'codex' &&
+    (accountId
+      ? codexManagedAccounts.find((a) => a.id === accountId)?.managedHomePath
+      : getSystemCodexHomePath())
+  const epoch = home ? codexReplayAuthEpochForHome(home) : 0
   const available = new Set<string | null>([null])
   for (const row of roster ?? []) {
     if (row.signedOutAt === undefined && !row.wslDistro) {
@@ -43,6 +56,7 @@ export function capturePick(
     (!accountId || !readPausedAccountIds(settings, provider).has(accountId))
   const controller = new AbortController()
   const timeout = 300_000
+  const deadline = Date.now() + timeout
   const signal = AbortSignal.any([
     controller.signal,
     AbortSignal.timeout(timeout),
@@ -52,6 +66,10 @@ export function capturePick(
     const s = store.getSettings()
     return (
       !!allowed &&
+      !isHostStoppingOrShuttingDown() &&
+      (!home || codexAuthIdentityCurrent(home, epoch)) &&
+      s.agentDefaultEnv === settings.agentDefaultEnv &&
+      Date.now() < deadline &&
       !signal.aborted &&
       manualAccountMovesEnabled(provider) &&
       host === getStructuredAgentSessionHost() &&
@@ -77,17 +95,18 @@ export function capturePick(
     host,
     adapter,
     available,
-    settings,
+    codexManagedAccounts,
     accountLabel: label ?? '',
     manualSwitchId: randomUUID(),
     controller,
     signal,
     current,
-    deadline: Date.now() + timeout
+    deadline
   }
 }
 
-export type Candidate = {
+type Candidate = {
+  valid?: () => boolean
   proof: unknown
   live: boolean
   run?: () => Promise<unknown>

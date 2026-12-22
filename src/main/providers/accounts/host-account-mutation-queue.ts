@@ -66,13 +66,32 @@ export const selectionReceipts = new WeakMap<
   (owner: string, id: string | null) => string | undefined
 >()
 
-export async function desktopSelection<T extends object>(
+type SelectionReply = {
+  accounts?: { id: string; needsSignIn?: true; mismatchedLogin?: object }[]
+  systemDefault?: { authKind: string }
+  systemDefaultNeedsSignIn?: string
+}
+
+export async function desktopSelection<T extends SelectionReply>(
   operation: Promise<T>,
   accountId: string | null,
   owner?: string
 ): Promise<T & { manualSwitchId?: string }> {
   const result = await operation
-  const manualSwitchId = owner && selectionReceipts.get(result)?.(owner, accountId)
+  const bind = owner && selectionReceipts.get(result)
+  if (!owner || !bind) {
+    return result
+  }
+  const row = result.accounts?.find((a) => a.id === accountId)
+  if (
+    accountId
+      ? row?.needsSignIn || row?.mismatchedLogin
+      : result.systemDefaultNeedsSignIn ||
+        (result.systemDefault && result.systemDefault.authKind !== 'oauth')
+  ) {
+    return result
+  }
+  const manualSwitchId = bind(owner, accountId)
   return manualSwitchId ? { ...result, manualSwitchId } : result
 }
 

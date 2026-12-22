@@ -58,7 +58,7 @@ export function selectedMoveTarget(
     const adapter = auto?.automaticSwitchAdapters?.get(provider)
     const terminal = adapter?.terminal
     const id = record.sessionId
-    if (!terminal || !adapter.idle() || !usageLimitAttributionBindingHolds(id, host, binding)) {
+    if (!terminal || !adapter?.idle() || !usageLimitAttributionBindingHolds(id, host, binding)) {
       return { kind: 'wait' }
     }
     const accountId = terminal.hostAccount()
