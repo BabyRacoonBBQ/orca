@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
 import { parse as parseToml } from 'smol-toml'
+import { BoundedMap } from '../../../../shared/collections/bounded-map'
 import {
   getTomlSections,
   isRuntimeProjectTomlSection,
@@ -8,12 +9,13 @@ import {
 } from '../../configuration/toml/config-toml-runtime-owned-sections'
 import { findProjectTrustLevelEntries } from '../../trust/toml/config-toml-project-trust-level'
 
-let lastConfig: { raw: string; digest: string } | undefined
+const configDigestCache = new BoundedMap<string, string>({ maxEntries: 8 })
 
 export function isolatedCatalogConfigDigest(bytes: Buffer): string {
   const raw = createHash('sha256').update(bytes).digest('hex')
-  if (lastConfig?.raw === raw) {
-    return lastConfig.digest
+  const cached = configDigestCache.get(raw)
+  if (cached !== undefined) {
+    return cached
   }
   try {
     const config = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)
@@ -41,7 +43,7 @@ export function isolatedCatalogConfigDigest(bytes: Buffer): string {
       }
     }
     const digest = createHash('sha256').update(joinTomlBlocks(blocks)).digest('hex')
-    lastConfig = { raw, digest }
+    configDigestCache.set(raw, digest)
     return digest
   } catch {
     return raw

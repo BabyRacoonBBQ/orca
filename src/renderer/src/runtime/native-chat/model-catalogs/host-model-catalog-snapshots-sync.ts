@@ -153,7 +153,9 @@ export function installHostModelCatalogSnapshotsSync(): () => void {
         stop()
         contactStops.delete(environmentId)
         // A same-id re-add is a new host: its first status must not inherit these lists.
-        forgetHostModelCatalogSnapshots({ kind: 'environment', environmentId })
+        forgetHostModelCatalogSnapshots({ kind: 'environment', environmentId }, undefined, {
+          evictHost: true
+        })
         preloadedFrom.delete(toRuntimeExecutionHostId(environmentId))
       }
     }
