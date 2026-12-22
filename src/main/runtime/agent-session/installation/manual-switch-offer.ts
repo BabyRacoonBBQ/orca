@@ -1,6 +1,5 @@
 import { forEachWithConcurrency } from '../../../../shared/concurrency/map-with-concurrency'
 import { randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
 import type { OrcaRuntimeService as Runtime } from '../../orca-runtime'
 import {
   selectionCommits,
@@ -13,23 +12,19 @@ import { discoverChats } from './manual-switch-chats'
 import { discoverPanes } from './manual-switch-panes'
 import { loadOrchestrationDbClassIfPresent } from '../../orchestration/db/orchestration-db-class'
 
-type Answer =
-  | { action: 'none' | 'admitted' }
-  | {
-      action: 'offer'
-      offerId: string
-      accountLabel: string
-      count: number
-      liveCount: number
-      terminalCount: number
-    }
-const none: Answer = { action: 'none' }
+type Request = { provider: Provider; accountId: string | null; version: 1 } & (
+  | { manualSwitchId: string }
+  | { offerId: string }
+)
+type Answer = Awaited<ReturnType<typeof inspect>>
+const none = { action: 'none' } as const
 type Receipt = {
   pick: Pick
   owner?: string
   listing?: Promise<Answer>
-  offer?: { id: string; proof: Map<string, unknown> }
-  consumed?: boolean
+  offer?: { id: string; keys: Set<string>; liveCount: number }
+  expires: number
+  timer: NodeJS.Timeout
 }
 const selections = new WeakMap<Runtime, Map<Provider, Receipt>>()
 
@@ -43,9 +38,13 @@ export function watchSelectionReceipts(runtime: Runtime, store: object) {
     }
     try {
       const pick = capturePick(runtime, provider, accountId, repeat)
-      const receipt: Receipt = { pick }
+      const timer = setTimeout(() => pick.controller.abort(), 300_000).unref()
+      const receipt: Receipt = { pick, timer, expires: Date.now() + 300_000 }
       active.set(provider, receipt)
-      pick.signal.onabort = () => active.delete(provider)
+      pick.signal.onabort = () => {
+        clearTimeout(receipt.timer)
+        active.delete(provider)
+      }
       selectionReceipts.set(result, (owner, id) => {
         if (id !== accountId || receipt.owner || !pick.current()) {
           return
@@ -64,7 +63,7 @@ async function discover(pick: Pick, pass: Pass) {
     await loadOrchestrationDbClassIfPresent({})
     pick.runtime.getExistingOrchestrationDbForReceipts()
   }
-  if (!pick.current()) {
+  if (!(await pick.credentials()) || !pick.current()) {
     return
   }
   await discoverChats(pick, pass)
@@ -84,44 +83,41 @@ function execute(pick: Pick, pass: Pass) {
   }).finally(pass.release)
 }
 
-async function inspect(receipt: Receipt, confirm: boolean): Promise<Answer> {
-  const { pick } = receipt
-  const pass: Pass = { rows: new Map(), release: () => {}, valid: pick.current }
-  let admitted = false
+async function inspect(receipt: Receipt) {
+  const { pick, offer: previous } = receipt
+  receipt.offer = undefined
+  const pass: Pass = {
+    rows: new Map(),
+    accepts: (key) => !previous || previous.keys.has(key),
+    deadline: previous ? Date.now() + 300_000 : receipt.expires
+  }
   try {
-    const scan = await awaitWithinDeadline(discover(pick, pass), pick.deadline, Date.now)
-    if (!scan.ok || !pass.valid() || !pass.rows.size) {
+    const scan = await awaitWithinDeadline(discover(pick, pass), pass.deadline, Date.now)
+    if (!scan.ok || !pick.current() || !pass.rows.size) {
       return none
     }
-    const proof = new Map<string, unknown>()
-    let liveCount = 0
-    let terminalCount = 0
-    for (const [key, row] of pass.rows) {
-      if (row.valid && !row.valid()) {
-        return none
-      }
-      proof.set(key, [row.live, row.proof])
-      liveCount += Number(row.live)
-      terminalCount += Number(key.startsWith('pane:'))
-    }
-    if (confirm) {
-      if (!isDeepStrictEqual(receipt.offer?.proof, proof)) {
-        return none
-      }
-      admitted = true
+    const keys = new Set(pass.rows.keys())
+    const liveCount = [...pass.rows.values()].filter((row) => row.live).length
+    const terminalCount = [...keys].filter((key) => key.startsWith('pane:')).length
+    if (previous && (previous.liveCount || !liveCount)) {
       void execute(pick, pass).catch((error) => console.warn('[accounts] Move interrupted', error))
-      return { action: 'admitted' }
+      pass.release = undefined
+      return { action: 'admitted' } as const
     }
     const offerId = randomUUID()
-    receipt.offer = { id: offerId, proof: structuredClone(proof) }
-    const counts = { count: proof.size, liveCount, terminalCount }
-    return { action: 'offer', offerId, accountLabel: pick.accountLabel, ...counts }
+    receipt.offer = { id: offerId, keys, liveCount }
+    clearTimeout(receipt.timer)
+    receipt.timer = setTimeout(() => pick.controller.abort(), 300_000).unref()
+    receipt.expires = Date.now() + 300_000
+    const counts = { count: pass.rows.size, liveCount, terminalCount }
+    return { action: 'offer', offerId, accountLabel: pick.accountLabel, ...counts } as const
   } catch (error) {
     console.warn('[accounts] Cannot verify session move', error)
     return none
   } finally {
-    if (!admitted) {
-      pass.release()
+    pass.release?.()
+    if (!receipt.offer) {
+      receipt.listing = undefined
     }
   }
 }
@@ -129,17 +125,13 @@ async function inspect(receipt: Receipt, confirm: boolean): Promise<Answer> {
 export async function manualSwitch(
   runtime: Runtime,
   owner: string | undefined,
-  params: {
-    provider: Provider
-    accountId: string | null
-    version: 1
-  } & ({ manualSwitchId: string } | { offerId: string })
+  params: Request
 ): Promise<Answer> {
   const receipt = selections.get(runtime)?.get(params.provider)
   if (
     !owner ||
     !receipt ||
-    receipt.consumed ||
+    Date.now() >= receipt.expires ||
     receipt.owner !== owner ||
     receipt.pick.accountId !== params.accountId ||
     !receipt.pick.current()
@@ -148,12 +140,13 @@ export async function manualSwitch(
   }
   if ('manualSwitchId' in params) {
     return receipt.pick.manualSwitchId === params.manualSwitchId
-      ? (receipt.listing ??= inspect(receipt, false))
+      ? (receipt.listing ??= inspect(receipt))
       : none
   }
   if (receipt.offer?.id !== params.offerId) {
     return none
   }
-  receipt.consumed = true
-  return inspect(receipt, true)
+  clearTimeout(receipt.timer)
+  receipt.expires = 0
+  return (receipt.listing = inspect(receipt))
 }

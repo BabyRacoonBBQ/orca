@@ -1,3 +1,4 @@
+import type { scanAutomaticPaneHolders } from '../../session-lifecycle/projection/automatic-pane-holders'
 import { watchSelectionReceipts } from './manual-switch-offer'
 import { readWorkerPresence } from '../../orchestration/db/worker-presence/worker-presence-store'
 import { presenceReportId } from '../../orchestration/workers/turn-stops/worker-turn-stop-report'
@@ -21,12 +22,12 @@ import { isOwnerFiled } from '../../terminal/records/pty-audience'
 
 type Selection = { provider: limited.SwitchProvider; accountId: string | null }
 type Choice = { switchedAt: number; cutIds?: string[] }
-async function stoppedTerminals(
+export function stoppedTerminals(
   runtime: Runtime,
   provider: limited.SwitchProvider,
   switchedAt: number,
   current: () => boolean,
-  changed?: Set<string | null>
+  inventory: Awaited<ReturnType<typeof scanAutomaticPaneHolders>>
 ) {
   const { adapters, paneMover, readCooldowns } = runtime.getAutomaticSwitchRuntime()
   const adapter = adapters.get(provider)!
@@ -35,8 +36,8 @@ async function stoppedTerminals(
   const idle = movePane.isAgentPaneIdlePhase
   const readHookRow = (key: string) => transitions.latestRow(key)
   const phaseOf = (key: string) => transitions.phaseOf(key)
-  const target = terminal.hostAccount()
-  const { panes, snapshot } = await paneMover.holders.scan(provider, terminal, target, changed)
+  const { panes, snapshot } = inventory
+  const target = snapshot.target
   return (current() ? panes : []).flatMap((pane) => {
     const { paneKey, pty, session } = pane
     const row = readHookRow(paneKey)
@@ -76,6 +77,7 @@ async function stoppedTerminals(
     return [
       {
         id: paneKey,
+        dispatchId: worker.dispatchId,
         workspaceId: pty.worktreeId,
         title: row.prompt?.trim(),
         source: source ?? null,
@@ -177,7 +179,7 @@ export async function usageLimitedAgents(
       !blocked
     )
   }
-  const { adapters } = runtime.getAutomaticSwitchRuntime()
+  const { adapters, paneMover } = runtime.getAutomaticSwitchRuntime()
   const adapter = adapters.get(provider)
   const service = runtime.getUsageRateLimits()
   const stale = choice && (choice.switchedAt !== switchedAt || auto === !!choice.cutIds)
@@ -227,7 +229,13 @@ export async function usageLimitedAgents(
   const changed = choice ? new Set<string | null>() : undefined
   const off = changed && runtime.watchPtyChanges((id) => changed.add(id))
   try {
-    const panes = await stoppedTerminals(runtime, provider, switchedAt, current, changed)
+    const inventory = await paneMover.holders.scan(
+      provider,
+      adapter.terminal,
+      adapter.terminal.hostAccount(),
+      changed
+    )
+    const panes = stoppedTerminals(runtime, provider, switchedAt, current, inventory)
     if (!current()) {
       return result
     }

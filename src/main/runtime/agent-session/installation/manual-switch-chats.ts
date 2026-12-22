@@ -1,6 +1,6 @@
+import { AGENT_SESSION_RESTART_CONTINUE_TIMEOUT_MS } from '../../../../shared/agent-session/lifecycle/resume/agent-session-restart-continue-timeout'
 import { createChatOrcaSessionIdResolver } from '../../orchestration/addressing/session-lineage/canonical-orca-session-id'
 import { randomUUID } from 'node:crypto'
-import { isDeepStrictEqual } from 'node:util'
 import { createStructuredAgentSessionOperationId } from '../../../../shared/agent-session/lifecycle/operations/structured-agent-session-mutation'
 import { readAgentJournalTurn } from '../../../../shared/agent-session/lifecycle/records/agent-session-turn-record'
 import { LOCAL_EXECUTION_HOST_ID } from '../../../../shared/execution-host/execution-host'
@@ -13,10 +13,7 @@ import {
   captureMoveQueue,
   movePrompts
 } from '../../../native-chat/agent-session-wire/host/structured-agent-session-account-move-queue'
-import {
-  moveAuthority,
-  moving
-} from '../../../native-chat/agent-session-wire/host/structured-agent-session-account-move-transition'
+import { moving } from '../../../native-chat/agent-session-wire/host/structured-agent-session-account-move-transition'
 import { hostCanStartRecord } from '../../../native-chat/agent-session-wire/providers/structured-agent-session-provider-support'
 import { chatMoveAssignment } from '../../orchestration/workers/turn-stops/chat-worker-move'
 import { structuredChatHasActiveDispatch } from '../../orchestration/terminal-authority/structured-sessions/structured-worker-custody'
@@ -26,21 +23,22 @@ import { selectedAccountRoom } from './switch-target-hold'
 import type { Pass, Pick } from './manual-switch-selection'
 
 export async function discoverChats(pick: Pick, pass: Pass) {
-  const { runtime, host, provider, current, accountId, auto, switchedAt } = pick
-  const { adapter, deadline, signal, repeat } = pick
-  if (!host) {
+  const { runtime, host, provider, current, accountId, auto, switchedAt, signal, repeat } = pick
+  if (!host || (provider === 'codex' && !runtime.getAutomaticSwitchRuntime().canNameCodex())) {
     return
   }
   const { store } = host.deps
-  const revision = store.senderIdentityRevision()
-  pass.valid = () => current() && revision === store.senderIdentityRevision()
   const starting = new Set(host.startingSessionIds())
   const canonical = createChatOrcaSessionIdResolver()
   const open = new Map(openUsageLimitChats(store).map((id) => [canonical(id), id]))
-  const ids = [...open.values()].filter((id) => {
+  const owner = (id: string) => chatMoveAssignment(runtime.openedOrchestrationDb(), id)
+  const keys = new Map<string, string>()
+  const keyFor = (id: string) => {
     const record = store.getRecord(id)
+    const source = record && provenAccountId(record)
     if (
       !record ||
+      source === undefined ||
       record.provider !== provider ||
       record.location.executionHostId !== LOCAL_EXECUTION_HOST_ID ||
       record.location.wslDistro !== null ||
@@ -51,79 +49,60 @@ export async function discoverChats(pick: Pick, pass: Pass) {
       host.deps.ephemeralSession?.(id) ||
       starting.has(id)
     ) {
-      return false
-    }
-    const source = provenAccountId(record)
-    if (source === undefined) {
-      return false
+      return
     }
     const pending = pendingAccountMove(record)
     const from =
-      !host.moveSession(id)?.child && pending && pick.available.has(pending.accountId)
+      !host.moveSession(id)?.child && pending && pick.hasAccount(pending.accountId)
         ? pending.accountId
         : source
-    return from !== accountId && (!repeat || !pick.available.has(from))
-  })
-  if (!ids.length) {
-    return
-  }
-  if (provider === 'codex') {
-    if (!runtime.getAutomaticSwitchRuntime().canNameCodex()) {
+    if (from === accountId || (repeat && pick.hasAccount(from))) {
       return
     }
-    const { namedAccount } =
-      await import('../../../codex-accounts/runtime-home/routing/named-codex-launch-home')
-    namedAccount({ codexManagedAccounts: pick.codexManagedAccounts }, accountId)
+    const worker = owner(id)
+    return worker !== false && JSON.stringify([id, record.location.workspaceId, from, worker])
+  }
+  for (const id of open.values()) {
+    const key = keyFor(id)
+    if (key && pass.accepts(key)) {
+      keys.set(id, key)
+    }
+  }
+  if (!keys.size) {
+    return
   }
   const selected = host.usageLimitContinue.selected
-  const owner = (id: string) => chatMoveAssignment(runtime.openedOrchestrationDb(), id)
   const assignment = (id: string) => [owner(id)]
   const reserved = new Set<string>()
   const cuts = await selected.list(provider, switchedAt, current, assignment, {
-    ids,
+    ids: [...keys.keys()],
     reserved,
     auto: auto || repeat
   })
-  const service = runtime.getUsageRateLimits()
-  if (cuts.length && service && current()) {
-    const room = await selectedAccountRoom(service, pick, current, adapter?.targetHold)
-    const usable = (source: string | null, model?: string) => {
-      const now = Date.now()
-      const demand = deriveAccountQuotaDemand({ provider, model })
-      return (
-        current() &&
-        source !== accountId &&
-        adapter?.targetHold?.(accountId, demand, now) === undefined &&
-        room(demand, now)
-      )
-    }
+  const usable = cuts.length && (await quotaCheck(pick))
+  if (usable) {
     const cutIds = new Set<string>()
-    for (const cut of cuts) {
-      if (!cut.eligible || owner(cut.id) === false || !usable(cut.source, cut.model)) {
+    for (const { cutId, source, eligible, id, model } of cuts) {
+      if (!eligible || keyFor(id) !== keys.get(id) || !usable(source, model)) {
         continue
       }
       const run = cutIds.size
         ? undefined
         : () => selected.enqueue({ provider, switchedAt, current, assignment, usable, cutIds })
-      cutIds.add(cut.cutId)
-      pass.rows.set(cut.id, {
-        proof: [cut.cutId, cut.source, moveAuthority(store.getRecord(cut.id))],
-        live: false,
-        run
-      })
+      cutIds.add(cutId)
+      pass.rows.set(keys.get(id)!, { live: false, run })
     }
   }
-  for (const id of ids) {
+  for (const [id, key] of keys) {
     if (!current()) {
       return
     }
     const record = store.getRecord(id)
-    if (!record || reserved.has(id)) {
-      continue
-    }
     const session = host.moveSession(id)
     const writer = session?.child
     if (
+      !record ||
+      reserved.has(id) ||
       moving.has(session?.journal ?? record) ||
       session?.restartResume ||
       session?.restartSelection ||
@@ -137,11 +116,6 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     ) {
       continue
     }
-    const worker = owner(id)
-    if (worker === false) {
-      continue
-    }
-    const cursor = session?.journal.cursor().sequence
     const work = session && (await host.currentWork(id))
     const active = work?.activeTurn()
     const userItemId = active && readAgentJournalTurn(active.item.body)?.userItemId
@@ -154,40 +128,26 @@ export async function discoverChats(pick: Pick, pass: Pass) {
     }
     const turn =
       active && userItemId && work
-        ? {
-            itemId: active.item.itemId,
-            turnId: active.turnId,
-            userItemId,
-            ...movePrompts(work)
-          }
+        ? { itemId: active.item.itemId, turnId: active.turnId, userItemId, ...movePrompts(work) }
         : undefined
     const queue = session && (await captureMoveQueue(session.journal))
     if (queue && (queue.pending || queue.floor || queue.pauses.length)) {
       continue
     }
-    const child = writer ? { generation: writer.generation, fence: writer.fence } : undefined
-    const history = [moveAuthority(record), record.lastTurn, record.rewind]
-    const proof = [history, child, worker, turn, active?.item.revision, queue]
-    pass.rows.set(id, {
-      proof,
-      valid: () =>
-        host.moveSession(id) === session &&
-        session?.journal.cursor().sequence === cursor &&
-        isDeepStrictEqual(worker, owner(id)) &&
-        isDeepStrictEqual(moveAuthority(record), moveAuthority(store.getRecord(id))),
+    pass.rows.set(key, {
       live: !!writer,
       run: async () => {
         const open = () => current() && isUsageLimitChatOpen(store, id)
-        if (!open() || !isDeepStrictEqual(worker, owner(id)) || host.moveSession(id) !== session) {
+        if (!open() || keyFor(id) !== key || host.moveSession(id) !== session) {
           return 'superseded'
         }
         const result = await host.moveAccount({
           record,
-          child,
+          child: writer ?? undefined,
           turn,
           queue,
           accountId,
-          deadline,
+          deadline: Date.now() + AGENT_SESSION_RESTART_CONTINUE_TIMEOUT_MS,
           signal,
           current: open,
           operationId: createStructuredAgentSessionOperationId(randomUUID),
@@ -206,5 +166,24 @@ export async function discoverChats(pick: Pick, pass: Pass) {
         return result.outcome === 'interrupted-unconfirmed' ? 'may have continued' : result.outcome
       }
     })
+  }
+}
+
+export async function quotaCheck(pick: Pick) {
+  const { runtime, provider, accountId, current, adapter } = pick
+  const service = runtime.getUsageRateLimits()
+  if (!service || !current()) {
+    return
+  }
+  const room = await selectedAccountRoom(service, pick, current, adapter?.targetHold)
+  return (source: string | null, model?: string, group?: string) => {
+    const demand = deriveAccountQuotaDemand({ provider, model, group })
+    const now = Date.now()
+    return (
+      source !== accountId &&
+      current() &&
+      adapter?.targetHold?.(accountId, demand, now) === undefined &&
+      room(demand, now)
+    )
   }
 }

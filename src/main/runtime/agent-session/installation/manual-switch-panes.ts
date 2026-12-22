@@ -1,21 +1,29 @@
+import { TERMINAL_LIMIT_FOLLOWUP_TIMEOUT_MS } from '../../session-lifecycle/projection/automatic-pane-move'
 import { inspectManualPaneMove } from '../../session-lifecycle/projection/manual-pane-move'
-import { scanAutomaticPaneHolders } from '../../session-lifecycle/projection/automatic-pane-holders'
+import { quotaCheck } from './manual-switch-chats'
 import type { Pass, Pick } from './manual-switch-selection'
 
 export async function discoverPanes(pick: Pick, pass: Pass) {
-  const { runtime, adapter, route: target, provider, current, deadline } = pick
+  const { runtime, adapter, route: target, provider, current, switchedAt, auto } = pick
   const terminal = adapter?.terminal
-  if (!terminal?.resumes || Date.now() >= deadline) {
+  if (!terminal?.resumes || Date.now() >= pass.deadline) {
     return
   }
   const { paneMover: mover } = runtime.getAutomaticSwitchRuntime()
   const changed = new Set<string | null>()
-  pass.release = runtime.watchPtyChanges((id) => changed.add(id))
-  const valid = pass.valid
-  pass.valid = () => valid() && !changed.size
-  const { panes, snapshot: holders } = await scanAutomaticPaneHolders(terminal, target)
+  const off = runtime.watchPtyChanges((id) => changed.add(id))
+  pass.release = () => {
+    off()
+    changed.add(null)
+  }
+  const inventory = await mover.holders.scan(provider, terminal, target, changed)
+  const { panes, snapshot: holders } = inventory
+  const { stoppedTerminals } = await import('./manual-switch-limited-agents')
+  const cuts = auto ? [] : stoppedTerminals(runtime, provider, switchedAt, current, inventory)
+  const stopped = new Map(cuts.map((cut) => [cut.id, cut]))
+  const usable = cuts.length && (await quotaCheck(pick))
   for (const pane of panes) {
-    if (!pass.valid()) {
+    if (!current()) {
       return
     }
     const { paneKey, session, pty } = pane
@@ -24,45 +32,47 @@ export async function discoverPanes(pick: Pick, pass: Pass) {
       const latest = runtime.agentTransitions.latestRow(paneKey)
       return !!latest && !!terminal.limit?.(latest, Date.now())
     }
+    const cut = stopped.get(paneKey)
     if (
       !session ||
       pane.agent !== provider ||
       row?.structuredHost ||
       row?.providerSessionOnly ||
-      limited()
+      (!cut && limited())
     ) {
       continue
     }
-    const result = await inspectManualPaneMove({
-      runtime,
-      mover,
-      terminal,
-      pane,
-      holders,
-      target,
-      deadline,
-      isCurrent: () => current() && !limited()
-    })
+    const result =
+      cut ??
+      (await inspectManualPaneMove({
+        runtime,
+        mover,
+        terminal,
+        pane,
+        holders,
+        target,
+        deadline: pass.deadline,
+        isCurrent: () => current() && !limited()
+      }))
     if ('reason' in result) {
       continue
     }
-    const dispatch =
-      result.dispatchId &&
-      runtime.openedOrchestrationDb()?.getDispatchContextById(result.dispatchId)
-    const { source, incarnationId, dispatchId, busy } = result
-    const worker = [dispatchId, dispatch && dispatch.consumer_generation]
-    const identity = [pty.ptyId, pty.worktreeId, session, source, incarnationId]
-    pass.rows.set(`pane:${paneKey}`, {
-      live: true,
-      proof: [identity, worker, busy, row?.stateStartedAt],
-      run: async () => {
-        if (limited() || changed.has(null) || changed.has(pty.ptyId)) {
-          return 'superseded'
-        }
-        const moved = await result.move()
-        const { stage, prompt, reason } = moved
-        return { stage, prompt, reason, kept: stage === 'moved' && moved.keptOldAccount }
+    const { source, dispatchId } = result
+    const db = runtime.openedOrchestrationDb()
+    const generation = dispatchId && db?.getDispatchContextById(dispatchId)?.consumer_generation
+    const owner = [pty.ptyId, pty.worktreeId, pty.incarnationId, source, dispatchId, generation]
+    const key = `pane:${JSON.stringify([paneKey, session.id, owner])}`
+    if (!pass.accepts(key)) {
+      continue
+    }
+    if ('run' in result) {
+      const allowed = () => !!usable && usable(source, result.model, result.group)
+      if (result.eligible && allowed()) {
+        pass.rows.set(key, { live: false, run: () => result.run(allowed) })
       }
-    })
+    } else {
+      const run = () => result.move(Date.now() + TERMINAL_LIMIT_FOLLOWUP_TIMEOUT_MS)
+      pass.rows.set(key, { live: true, run })
+    }
   }
 }

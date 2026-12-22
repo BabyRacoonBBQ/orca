@@ -1,3 +1,4 @@
+import { setup, window, healthy, observations } from './manual-switch-limited-agents.test-fixture'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -24,10 +25,7 @@ import * as native from '../../../antigravity/native-account-host'
 import { AGY_HOST_SELECTION } from '../../../antigravity/agy-account-selection'
 import { selectAntigravityAccount } from '../../rpc/methods/accounts/antigravity-account-select'
 import * as backend from '../../rpc/methods/accounts/antigravity-chat-backend'
-import {
-  getDefaultPersistedState,
-  getDefaultSettings
-} from '../../../../shared/orca-profiles/constants'
+import { getDefaultPersistedState } from '../../../../shared/orca-profiles/constants'
 import { STALE_THRESHOLD_MS } from '../../../rate-limits/service/service-types'
 import { createQueuedMessageTestRig } from '../../../native-chat/agent-session-wire/host/testing/structured-agent-session-queued-message-rig.test-fixture'
 import {
@@ -37,13 +35,10 @@ import {
 import { appendUsageLimitedTurn } from '../../../native-chat/agent-session-wire/host/testing/structured-agent-session-usage-limited-turn.test-fixture'
 import * as registry from '../../../native-chat/agent-session-wire/host/structured-agent-session-registry'
 import { beforeEach, expect, it, vi } from 'vitest'
-import { indexAccountUsageObservations } from '../../../../shared/agent-usage/rate-limits/account-usage-observations'
 import { RateLimitService } from '../../../rate-limits/service/rate-limit-service'
 import type { AutomaticSwitchTerminalPane } from '../../../providers/accounts/automatic-switch-adapter'
-import { partialRuntimeStore } from '../../construction/test-context/runtime-store-partial-fixture'
 import { OrcaRuntimeService } from '../../orca-runtime'
 import { makePty, makeRow } from '../../terminal/recovery/terminal-usage-limit.test-fixture'
-import { AutomaticPaneMover } from '../../session-lifecycle/projection/automatic-pane-move'
 import { usageLimitedAgents } from './manual-switch-limited-agents'
 
 let home: string
@@ -58,79 +53,6 @@ beforeEach(() => {
 })
 
 const query = { provider: 'codex' as const, accountId: 'b' }
-
-const window = { usedPercent: 10, resetsAt: null, windowMinutes: 300, resetDescription: null }
-const healthy = { status: 'ok' as const, error: null, weekly: null, session: window }
-function observations(provider: 'claude' | 'codex') {
-  const readingAccount = { accountId: 'b', runtime: 'host' as const, wslDistro: null }
-  const usageMetadata = { readingAccount }
-  return indexAccountUsageObservations({ ...healthy, provider, updatedAt: NOW, usageMetadata }, [])
-}
-function setup(auto: boolean, existing?: OrcaRuntimeService) {
-  const settings = {
-    ...getDefaultSettings('/tmp'),
-    automaticAccountSwitching: auto,
-    activeCodexManagedAccountId: 'b',
-    activeCodexManagedAccountIdsByRuntime: { host: 'b', wsl: {} },
-    automaticAccountSwitchFloors: { codex: 0 }
-  }
-  const store = partialRuntimeStore({ getSettings: () => settings })
-  const runtime = existing ?? new OrcaRuntimeService(store)
-  if (existing) {
-    vi.spyOn(existing.requireStore(), 'getSettings').mockReturnValue(settings)
-  }
-  const usage = new RateLimitService()
-  vi.spyOn(runtime, 'getUsageRateLimits').mockReturnValue(usage)
-  vi.spyOn(usage, 'cachedAccountUsage').mockReturnValue(observations('codex'))
-  const switched = runtime.getAutomaticSwitchRuntime()
-  const terminal = switched.adapters.get('codex')!.terminal!
-  const panes: AutomaticSwitchTerminalPane[] = ['one', 'two', 'wsl', 'unknown', 'busy'].map(
-    (id) => ({
-      agent: 'codex',
-      paneKey: id,
-      pty: { ...makePty(id), isWsl: id === 'wsl' },
-      session: id === 'unknown' ? null : { key: 'session_id', id }
-    })
-  )
-  terminal.panes = async () => panes
-  terminal.paneForKey = (key) => panes.find((p) => p.paneKey === key) ?? null
-  terminal.paneAccount = () => 'a'
-  terminal.paneStillMoves = () => true
-  const sent: string[] = []
-  const onMove = vi.fn<(id: string) => void>()
-  const phaseOf = (key: string) => (key === 'busy' ? 'working' : 'done')
-  vi.spyOn(runtime.agentTransitions, 'phaseOf').mockImplementation(phaseOf)
-  vi.spyOn(runtime.agentTransitions, 'latestRow').mockImplementation((paneKey) =>
-    makeRow({
-      paneKey,
-      agentType: 'codex',
-      mainAgent: {
-        state: 'done',
-        outcome: 'failure',
-        stateStartedAt: 100,
-        failure: { error: 'usage_limit_exceeded' }
-      }
-    })
-  )
-  if (!existing) {
-    switched.paneMover = new AutomaticPaneMover({
-      isSwitchingEnabled: () => auto,
-      phaseOf,
-      restartRefusalBeforeStop: () => null,
-      restartAgentPaneInPlace: async (ptyId, args, _current, beforeStop) => {
-        if (!beforeStop(makePty(ptyId))) {
-          return { ok: false, reason: 'busy' }
-        }
-        onMove(ptyId)
-        args.assertBeforeFollowup?.()
-        sent.push([ptyId, args.providerSession?.id, args.followupPrompt?.split(' ')[0]].join('/'))
-        return { ok: true, ptyId: `${ptyId}-new`, followupAccepted: Promise.resolve(true) }
-      }
-    })
-  }
-  settings.automaticAccountSwitchFloors = { codex: 200 }
-  return { settings, runtime, sent, terminal, panes, usage, onMove }
-}
 
 it('resumes only a checked conversation and leaves the manual floor in place for its siblings', async () => {
   const { settings, runtime, sent } = setup(false)
@@ -786,3 +708,48 @@ it.each(dispatchScenarios)(
     }
   }
 )
+
+it('continues only the remaining counted terminal once with automatic switching off', async () => {
+  const { settings, runtime, sent, panes } = setup(false)
+  const { manualSwitch } = await import('./manual-switch-offer')
+  const { selectionCommits, desktopSelection } =
+    await import('../../../providers/accounts/host-account-mutation-queue')
+  const route = await import('../launch/structured-agent-account-route')
+  const enabled = vi.spyOn(route, 'manualAccountMovesEnabled').mockReturnValue(true)
+  try {
+    settings.codexManagedAccounts = [
+      {
+        id: 'b',
+        email: 'b@example.test',
+        managedHomePath: home,
+        createdAt: 1,
+        updatedAt: 1,
+        lastAuthenticatedAt: 1
+      }
+    ]
+    const result = {}
+    selectionCommits.get(runtime.requireStore())!('codex', 'b', false, result)
+    const pick = await desktopSelection(Promise.resolve(result), 'b', 'desktop')
+    const params = { ...query, version: 1 } as const
+    const offer = await manualSwitch(runtime, 'desktop', {
+      ...params,
+      manualSwitchId: pick.manualSwitchId!
+    })
+    expect(offer).toMatchObject({ action: 'offer', count: 2, terminalCount: 2 })
+    if (offer.action !== 'offer') {
+      throw new Error('missing offer')
+    }
+    panes.splice(0, 1, {
+      ...panes[0],
+      paneKey: 'new',
+      pty: makePty('new'),
+      session: { key: 'session_id', id: 'new' }
+    })
+    const answer = () => manualSwitch(runtime, 'desktop', { ...params, offerId: offer.offerId })
+    expect(await answer()).toEqual({ action: 'admitted' })
+    expect(await answer()).toEqual({ action: 'none' })
+    await vi.waitFor(() => expect(sent).toEqual(['two/two/Continue']))
+  } finally {
+    enabled.mockRestore()
+  }
+})
