@@ -1,0 +1,137 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { beforeEach, expect, it, vi } from 'vitest'
+import { installFakeAppEnvironment } from '../../../../../config/scripts/test-runtime/environment/vitest-host-ports-setup'
+import {
+  desktopSelection,
+  selectionCommits
+} from '../../../providers/accounts/host-account-mutation-queue'
+import { AutomaticPaneMover } from '../../session-lifecycle/projection/automatic-pane-move'
+import { makePty, makeRow } from '../../terminal/recovery/terminal-usage-limit.test-fixture'
+import * as route from '../launch/structured-agent-account-route'
+import { setup } from './manual-switch-limited-agents.test-fixture'
+import { manualSwitch } from './manual-switch-offer'
+
+let home: string
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'move-panes-'))
+  installFakeAppEnvironment({ getPath: () => home })
+  vi.useFakeTimers({ toFake: ['Date'], now: 1_800_000_000_000 })
+  vi.spyOn(route, 'manualAccountMovesEnabled').mockReturnValue(true)
+  return () => {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+async function question({ settings, runtime }: ReturnType<typeof setup>, count: number) {
+  settings.codexManagedAccounts = [
+    {
+      id: 'b',
+      email: 'b@example.test',
+      managedHomePath: home,
+      createdAt: 1,
+      updatedAt: 1,
+      lastAuthenticatedAt: 1
+    }
+  ]
+  const result = {}
+  selectionCommits.get(runtime.requireStore())!('codex', 'b', false, result)
+  const pick = await desktopSelection(Promise.resolve(result), 'b', 'desktop')
+  const params = { provider: 'codex', version: 1, accountId: 'b' } as const
+  const offer = await manualSwitch(runtime, 'desktop', {
+    ...params,
+    manualSwitchId: pick.manualSwitchId!
+  })
+  expect(offer).toMatchObject({ action: 'offer', count, terminalCount: count })
+  if (offer.action !== 'offer') {
+    throw new Error('missing offer')
+  }
+  const answer = () => manualSwitch(runtime, 'desktop', { ...params, offerId: offer.offerId })
+  return answer
+}
+
+it('retains a failed confirmation and continues only the remaining counted terminal once', async () => {
+  const fixture = setup(false)
+  const { panes, terminal, sent } = fixture
+  const answer = await question(fixture, 2)
+  panes.splice(0, 1, {
+    ...panes[0],
+    paneKey: 'new',
+    pty: makePty('new'),
+    session: { key: 'session_id', id: 'new' }
+  })
+  vi.spyOn(terminal, 'panes').mockRejectedValueOnce(new Error('inventory unavailable'))
+  expect(await answer()).toEqual({ action: 'none' })
+  expect(await answer()).toEqual({ action: 'admitted' })
+  expect(await answer()).toEqual({ action: 'none' })
+  await vi.waitFor(() => expect(sent).toEqual(['two/two/Continue']))
+})
+
+it.each([false, true])(
+  'checks each queued terminal at its own start with automatic switching %s',
+  async (auto) => {
+    const fixture = setup(auto)
+    const { runtime, panes } = fixture
+    const ids = Array.from({ length: 12 }, (_, i) => String(i))
+    panes.length = 0
+    for (const id of ids) {
+      const leaf = id.padStart(12, '0')
+      panes.push({
+        agent: 'codex',
+        paneKey: `aaaaaaaa-0000-4000-8000-${leaf}:bbbbbbbb-0000-4000-8000-${leaf}`,
+        pty: { ...makePty(id), incarnationId: `inc-${id}` },
+        session: { key: 'session_id', id }
+      })
+    }
+    const working = new Set([panes[9].paneKey, panes[11].paneKey])
+    const phaseOf = (key: string) => (working.has(key) ? ('working' as const) : ('done' as const))
+    vi.mocked(runtime.agentTransitions.phaseOf).mockImplementation(phaseOf)
+    vi.mocked(runtime.agentTransitions.latestRow).mockReturnValue(null)
+    vi.spyOn(runtime, 'manualPaneRestartRefusal').mockResolvedValue(null)
+    const gate = Promise.withResolvers<void>()
+    const starts: string[] = []
+    const restart: typeof runtime.restartAgentPaneInPlace = async (id, args) => {
+      starts.push(
+        `${id}:${args.manualMove ? (args.manualMove.busy ? 'continue' : 'idle') : 'limit'}`
+      )
+      await gate.promise
+      return { ok: true, ptyId: `new-${id}`, followupAccepted: Promise.resolve(true) }
+    }
+    vi.spyOn(runtime, 'restartAgentPaneInPlace').mockImplementation(restart)
+    runtime.getAutomaticSwitchRuntime().paneMover = new AutomaticPaneMover({
+      isSwitchingEnabled: () => auto,
+      phaseOf,
+      capturePaneRestartWorker: (pane) => runtime.capturePaneRestartWorker(pane),
+      restartRefusalBeforeStop: () => null,
+      restartAgentPaneInPlace: restart
+    })
+    const answer = await question(fixture, 12)
+    expect(await answer()).toEqual({ action: 'admitted' })
+    await vi.waitFor(() => expect(starts).toHaveLength(2))
+    working.clear()
+    working.add(panes[10].paneKey)
+    vi.mocked(runtime.agentTransitions.latestRow).mockImplementation((key) =>
+      key === panes[11].paneKey
+        ? makeRow({
+            paneKey: key,
+            agentType: 'codex',
+            mainAgent: {
+              state: 'done',
+              outcome: 'failure',
+              stateStartedAt: Date.now(),
+              failure: { error: 'usage_limit_exceeded' }
+            }
+          })
+        : null
+    )
+    gate.resolve()
+    await vi.waitFor(() => expect(starts).toHaveLength(auto ? 11 : 12))
+    expect(starts).toContain('9:idle')
+    expect(starts).toContain('10:continue')
+    expect(starts.includes('11:limit')).toBe(!auto)
+    expect(await answer()).toEqual({ action: 'none' })
+  }
+)
