@@ -1,3 +1,5 @@
+import { agentJournalSubmissionReturnedToCard } from '../../../shared/agent-session/requests/agent-session-queued-submission'
+import { refusedUsageLimitContinue } from '../../../shared/native-chat/transcript/continuation/native-chat-orca-stop-cut'
 import type { JournalSqlStatusContext } from './journal-sql-status-context'
 import { compareJournalStatusPositions, type JournalStatusItem } from './journal-status-items'
 import { JOURNAL_PREDICTION_DENIED_STATUS_SQL } from './database/journal-submission-window-indexes'
@@ -122,4 +124,22 @@ export function readJournalSqlRootTurnPosition(
     sequenceIndex: Number(row.sequence_index),
     ordinal: Number(row.ordinal)
   }
+}
+
+export function nonRequestUserSubmission(
+  state: JournalSqlStatusContext,
+  item: JournalStatusItem['item']
+): boolean {
+  if (item.body.kind !== 'message' || item.body.role !== 'user') {
+    return false
+  }
+  const send = state.inputForItem(item.itemId)
+  if (!send) {
+    return false
+  }
+  return (
+    agentJournalSubmissionReturnedToCard(send) ||
+    send.answeredInTurn?.via === 'steer' ||
+    refusedUsageLimitContinue(send)
+  )
 }
