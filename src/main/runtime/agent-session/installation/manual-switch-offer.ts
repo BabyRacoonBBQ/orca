@@ -63,28 +63,14 @@ export function watchSelectionReceipts(
 
 function execute(pick: Pick, batch: Batch, keys: Map<string, string>) {
   const started = Promise.withResolvers<boolean>()
-  const queue = [...batch.rows]
-  const count = queue.length
-  let next = 0
+  const queue = batch.rows.entries()
   async function worker() {
-    while (next < queue.length) {
-      const index = next++
-      const [id, inspect] = queue[index]
+    for (const [id, inspect] of queue) {
       try {
-        const row = pick.current() && (await inspect())
-        if (!row || row.key !== keys.get(id) || !pick.current()) {
-          continue
-        }
-        if (row.run) {
+        const row = pick.current() && (await inspect(true))
+        if (row && row.run && row.key === keys.get(id) && pick.current()) {
           started.resolve(true)
-          const result = await row.run()
-          console.info('[accounts] Session move result', result)
-          if (result !== 'send-in-progress') {
-            continue
-          }
-        }
-        if (index < count) {
-          queue.push([id, inspect])
+          console.info('[accounts] Session move result', await row.run())
         }
       } catch (error) {
         console.warn('[accounts] Session move failed', error)

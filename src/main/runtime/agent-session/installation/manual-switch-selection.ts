@@ -29,8 +29,6 @@ export function capturePick(
   const terminal = adapter?.terminal
   const revision = terminal?.accountRevision?.()
   const route = terminal ? terminal.hostAccount() : accountId
-  const switchedAt = settings.automaticAccountSwitchFloors?.[provider] ?? 0
-  const auto = settings.automaticAccountSwitching === true
   const accounts = (s: typeof settings) =>
     provider === 'claude' ? s.claudeManagedAccounts : s.codexManagedAccounts
   let roster = accounts(settings)
@@ -81,8 +79,6 @@ export function capturePick(
       manualAccountMovesEnabled(provider) &&
       host === getStructuredAgentSessionHost() &&
       hostSelectionId(provider, s) === accountId &&
-      (s.automaticAccountSwitchFloors?.[provider] ?? 0) === switchedAt &&
-      (s.automaticAccountSwitching === true) === auto &&
       s.codexShareHistoryAcrossAccounts === settings.codexShareHistoryAcrossAccounts &&
       terminal?.accountRevision?.() === revision &&
       (!terminal || terminal.hostAccount() === route)
@@ -94,8 +90,10 @@ export function capturePick(
     accountId,
     repeat,
     route,
-    auto,
-    switchedAt,
+    get auto() {
+      return store.getSettings().automaticAccountSwitching === true
+    },
+    running: () => !isHostStoppingOrShuttingDown() && !host?.moveSignal().aborted,
     host,
     adapter,
     hasAccount,
@@ -117,9 +115,9 @@ export function capturePick(
   }
 }
 
-type Inspect = () => Promise<
-  { key: string; live: boolean; run?: () => Promise<unknown> } | undefined
->
+type Inspect = (
+  starting?: boolean
+) => Promise<{ key: string; live: boolean; run?: () => Promise<unknown> } | undefined>
 export type Batch = {
   rows: Map<string, Inspect>
   running?: () => boolean
