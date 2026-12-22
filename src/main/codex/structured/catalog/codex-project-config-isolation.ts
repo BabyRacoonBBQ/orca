@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { realpath } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
@@ -142,10 +142,17 @@ export async function createCodexCatalogInputStamper(input: {
     initialStamp: initial.stamp,
     stampAfterPrepare: async (): Promise<string | null> => {
       const next = await compute()
+      if (initial.systemConfig === null && next.systemConfig === null) {
+        const present = await stat(systemConfigPath).then(
+          () => true,
+          (error: NodeJS.ErrnoException) => error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR'
+        )
+        return present ? null : next.stamp
+      }
       const unchanged =
-        initial.systemConfig === null
-          ? next.systemConfig === null
-          : next.systemConfig !== null && initial.systemConfig.equals(next.systemConfig)
+        initial.systemConfig !== null &&
+        next.systemConfig !== null &&
+        initial.systemConfig.equals(next.systemConfig)
       return unchanged ? next.stamp : null
     }
   }
