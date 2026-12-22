@@ -1,13 +1,24 @@
 import { createHash } from 'node:crypto'
 import { realpath } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { dirname, join, resolve as resolvePath } from 'node:path'
 import { parse as parseToml } from 'smol-toml'
 import { BoundedMap } from '../../../../shared/collections/bounded-map'
+import { normalizeRuntimePathForComparison } from '../../../../shared/file-access/cross-platform-path'
+import { envWithPathRelativeTo } from '../../../../shared/shell/command-resolution/node-cli-command-resolution'
+import {
+  getSystemCodexHomePath,
+  resolveOrcaManagedCodexHomePath
+} from '../../configuration/homes/codex-home-paths'
 import {
   getTomlSections,
   isRuntimeProjectTomlSection,
   joinTomlBlocks
 } from '../../configuration/toml/config-toml-runtime-owned-sections'
+import { readCodexTopLevelString } from '../../configuration/toml/config-toml-top-level-string'
 import { findProjectTrustLevelEntries } from '../../trust/toml/config-toml-project-trust-level'
+import { expandLeadingHomePath } from '../../../filesystem/home-path-expansion'
+import { agentModelCatalogInputStamp } from '../../../native-chat/agent-model-catalog/agent-model-catalog-input-stamp'
 
 const configDigestCache = new BoundedMap<string, string>({ maxEntries: 8 })
 
@@ -65,4 +76,82 @@ export async function codexProjectConfigIsolationArgs(dir: string): Promise<stri
     .map((folder) => `${JSON.stringify(folder)}={trust_level="untrusted"}`)
     .join(',')
   return ['-c', `projects={${table}}`]
+}
+
+export async function createCodexCatalogInputStamper(input: {
+  command: string
+  prefixArgs: readonly string[]
+  cwd: string | undefined
+  listIn: string | undefined
+  launchDirectory: string | undefined
+  env: Record<string, string>
+  environment: NodeJS.ProcessEnv | undefined
+  accountHomePath: string
+  accountKind: string | undefined
+}): Promise<{
+  isManagedAccount: boolean
+  initialStamp: string
+  /** Returns the post-mirror stamp only when system config did not change after resolve(). */
+  stampAfterPrepare: () => Promise<string | null>
+}> {
+  const isSharedMirror =
+    normalizeRuntimePathForComparison(input.accountHomePath) ===
+    normalizeRuntimePathForComparison(resolveOrcaManagedCodexHomePath())
+  const isManagedAccount = !isSharedMirror && input.accountKind === 'managed'
+  const configSourceHome =
+    isSharedMirror || isManagedAccount ? getSystemCodexHomePath() : input.accountHomePath
+  const systemConfigPath = join(configSourceHome, 'config.toml')
+  const configFiles = isManagedAccount
+    ? [...new Set([systemConfigPath, join(input.accountHomePath, 'config.toml')])]
+    : [systemConfigPath]
+  const stampEnv = input.launchDirectory
+    ? envWithPathRelativeTo(input.env, input.launchDirectory)
+    : input.env
+  const credentialFiles = (
+    isSharedMirror
+      ? [...new Set([getSystemCodexHomePath(), input.accountHomePath])]
+      : [input.accountHomePath]
+  ).map((home) => join(home, 'auth.json'))
+  const compute = async (): Promise<{ stamp: string; systemConfig: Buffer | null }> => {
+    let systemConfig: Buffer | null = null
+    const stamp = await agentModelCatalogInputStamp({
+      command: input.command,
+      prefixArgs: input.prefixArgs,
+      cwd: input.listIn ?? process.cwd(),
+      env: stampEnv,
+      configFiles,
+      ...(input.cwd && input.listIn === input.cwd
+        ? { configDigest: isolatedCatalogConfigDigest }
+        : {}),
+      onConfigFileRead: (file, bytes) => {
+        if (file === systemConfigPath) {
+          systemConfig = bytes
+        }
+      },
+      // Codex resolves the catalog file against config.toml's folder and reads it at launch.
+      // Its `~` is $HOME on POSIX but the profile folder on Windows, where HOME is ignored.
+      referencedFileFor: (bytes, file) => {
+        const path = readCodexTopLevelString(bytes.toString('utf8'), 'model_catalog_json')
+        const home =
+          process.platform === 'win32' ? homedir() : (input.environment?.HOME ?? homedir())
+        return path ? resolvePath(dirname(file), expandLeadingHomePath(path, home)) : undefined
+      },
+      credentialFiles,
+      inspectInstallPackage: true
+    })
+    return { stamp, systemConfig }
+  }
+  const initial = await compute()
+  return {
+    isManagedAccount,
+    initialStamp: initial.stamp,
+    stampAfterPrepare: async () => {
+      const next = await compute()
+      const unchanged =
+        initial.systemConfig === null
+          ? next.systemConfig === null
+          : next.systemConfig !== null && initial.systemConfig.equals(next.systemConfig)
+      return unchanged ? next.stamp : null
+    }
+  }
 }

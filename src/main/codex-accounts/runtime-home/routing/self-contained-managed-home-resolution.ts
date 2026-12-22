@@ -193,7 +193,7 @@ async function mirrorConfigOffMain(
       true
     )
     if (managedGuard) {
-      managedGuard.assertRegistered()
+      await managedGuard.checkOwnership()
     }
   } catch {
     return false

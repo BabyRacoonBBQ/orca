@@ -1,11 +1,3 @@
-import { homedir } from 'node:os'
-import { dirname, join, resolve as resolvePath } from 'node:path'
-import { normalizeRuntimePathForComparison } from '../../../../shared/file-access/cross-platform-path'
-import {
-  getSystemCodexHomePath,
-  resolveOrcaManagedCodexHomePath
-} from '../../configuration/homes/codex-home-paths'
-import { agentModelCatalogInputStamp } from '../../../native-chat/agent-model-catalog/agent-model-catalog-input-stamp'
 import {
   assertStructuredAgentResolutionCurrent,
   type StructuredAgentResolutionOperation
@@ -33,11 +25,9 @@ import {
 } from './codex-models-cache-freshness'
 import {
   codexProjectConfigIsolationArgs,
-  isolatedCatalogConfigDigest
+  createCodexCatalogInputStamper
 } from './codex-project-config-isolation'
 import { applyCodexConfiguredLaunchDefaults } from '../launch/codex-configured-launch-defaults'
-import { readCodexTopLevelString } from '../../configuration/toml/config-toml-top-level-string'
-import { expandLeadingHomePath } from '../../../filesystem/home-path-expansion'
 import {
   resolveCodexStructuredInvocation,
   type CodexStructuredInvocationDeps
@@ -119,39 +109,19 @@ export function createCodexModelCatalogProbe(
         : definedEnv(environment)),
       CODEX_HOME: accountHomePath
     }
-    const isSharedMirror =
-      normalizeRuntimePathForComparison(accountHomePath) ===
-      normalizeRuntimePathForComparison(resolveOrcaManagedCodexHomePath())
-    const isManagedAccount =
-      !isSharedMirror && deps.resolveAccountKind?.(accountHomePath) === 'managed'
-    const configSourceHome =
-      isSharedMirror || isManagedAccount ? getSystemCodexHomePath() : accountHomePath
-    const configFiles = isManagedAccount
-      ? [...new Set([join(configSourceHome, 'config.toml'), join(accountHomePath, 'config.toml')])]
-      : [join(configSourceHome, 'config.toml')]
-    const computeInputStamp = () =>
-      agentModelCatalogInputStamp({
-        command,
-        prefixArgs,
-        cwd: listIn ?? process.cwd(),
-        env: launchDirectory ? envWithPathRelativeTo(env, launchDirectory) : env,
-        configFiles,
-        ...(cwd && listIn === cwd ? { configDigest: isolatedCatalogConfigDigest } : {}),
-        // Codex resolves the catalog file against config.toml's folder and reads it at launch.
-        // Its `~` is $HOME on POSIX but the profile folder on Windows, where HOME is ignored.
-        referencedFileFor: (bytes, file) => {
-          const path = readCodexTopLevelString(bytes.toString('utf8'), 'model_catalog_json')
-          const home = process.platform === 'win32' ? homedir() : (environment?.HOME ?? homedir())
-          return path ? resolvePath(dirname(file), expandLeadingHomePath(path, home)) : undefined
-        },
-        credentialFiles: (isSharedMirror
-          ? [...new Set([getSystemCodexHomePath(), accountHomePath])]
-          : [accountHomePath]
-        ).map((home) => join(home, 'auth.json')),
-        inspectInstallPackage: true
-      })
+    const stamper = await createCodexCatalogInputStamper({
+      command,
+      prefixArgs,
+      cwd,
+      listIn,
+      launchDirectory,
+      env,
+      environment,
+      accountHomePath,
+      accountKind: deps.resolveAccountKind?.(accountHomePath)
+    })
     return {
-      inputStamp: await computeInputStamp(),
+      inputStamp: stamper.initialStamp,
       identity: { command, args, cwd: listIn, overlay: Object.entries(overlay).sort() },
       run: async (
         signal?: AbortSignal,
@@ -164,10 +134,15 @@ export function createCodexModelCatalogProbe(
           signal?.throwIfAborted()
         }
         checkActive()
-        const configMirrorIncomplete = (await deps.prepareHome?.(accountHomePath)) === false
+        let configMirrorIncomplete = (await deps.prepareHome?.(accountHomePath)) === false
         checkActive()
-        if (isManagedAccount && deps.prepareHome && !configMirrorIncomplete) {
-          publish?.observePreparedStamp?.(await computeInputStamp())
+        if (stamper.isManagedAccount && deps.prepareHome && !configMirrorIncomplete) {
+          const postPrepareStamp = await stamper.stampAfterPrepare()
+          if (postPrepareStamp !== null) {
+            publish?.observePreparedStamp?.(postPrepareStamp)
+          } else {
+            configMirrorIncomplete = true
+          }
           checkActive()
         }
         const run = deps.runSession ?? runCodexAppServerSession

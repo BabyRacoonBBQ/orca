@@ -86,7 +86,7 @@ export function forgetHostModelCatalogSnapshots(
     generations.delete(hostKey)
     hostWideGenerations.delete(hostKey)
     hostWideRefreshGenerations.delete(hostKey)
-    forgottenListeners.forEach((listener) => listener(hostKey, undefined, options))
+    notifyForgottenListeners(hostKey, undefined, options)
     return
   }
   generations.set(hostKey, nextGeneration++)
@@ -110,7 +110,20 @@ export function forgetHostModelCatalogSnapshots(
       snapshots.delete(key)
     }
   }
-  forgottenListeners.forEach((listener) => listener(hostKey, agents, options))
+  notifyForgottenListeners(hostKey, agents, options)
+}
+
+function notifyForgottenListeners(
+  hostKey: string,
+  agents?: readonly string[],
+  options?: HostModelCatalogForgetOptions
+): void {
+  // Snapshot before dispatch so replacement reads subscribed during notification do not self-cancel.
+  for (const listener of Array.from(forgottenListeners)) {
+    if (forgottenListeners.has(listener)) {
+      listener(hostKey, agents, options)
+    }
+  }
 }
 
 /** Changes only when this host's catalog for `agent` (or the whole host) is dropped. */
