@@ -1,3 +1,4 @@
+import { watchSelectionReceipts } from './manual-switch-offer'
 import { readWorkerPresence } from '../../orchestration/db/worker-presence/worker-presence-store'
 import { presenceReportId } from '../../orchestration/workers/turn-stops/worker-turn-stop-report'
 import { chatWorkerDispatches } from '../../orchestration/workers/turn-stops/chat-worker-error-escalation'
@@ -24,7 +25,8 @@ async function stoppedTerminals(
   runtime: Runtime,
   provider: limited.SwitchProvider,
   switchedAt: number,
-  current: () => boolean
+  current: () => boolean,
+  changed?: Set<string | null>
 ) {
   const { adapters, paneMover, readCooldowns } = runtime.getAutomaticSwitchRuntime()
   const adapter = adapters.get(provider)!
@@ -34,7 +36,7 @@ async function stoppedTerminals(
   const readHookRow = (key: string) => transitions.latestRow(key)
   const phaseOf = (key: string) => transitions.phaseOf(key)
   const target = terminal.hostAccount()
-  const { panes, snapshot } = await paneMover.holders.scan(provider, terminal, target)
+  const { panes, snapshot } = await paneMover.holders.scan(provider, terminal, target, changed)
   return (current() ? panes : []).flatMap((pane) => {
     const { paneKey, pty, session } = pane
     const row = readHookRow(paneKey)
@@ -175,7 +177,7 @@ export async function usageLimitedAgents(
       !blocked
     )
   }
-  const { adapters, paneMover } = runtime.getAutomaticSwitchRuntime()
+  const { adapters } = runtime.getAutomaticSwitchRuntime()
   const adapter = adapters.get(provider)
   const service = runtime.getUsageRateLimits()
   const stale = choice && (choice.switchedAt !== switchedAt || auto === !!choice.cutIds)
@@ -223,13 +225,9 @@ export async function usageLimitedAgents(
     return result
   }
   const changed = choice ? new Set<string | null>() : undefined
-  const { changedPtys } = paneMover.holders
   const off = changed && runtime.watchPtyChanges((id) => changed.add(id))
   try {
-    if (changed) {
-      changedPtys.set(provider, changed)
-    }
-    const panes = await stoppedTerminals(runtime, provider, switchedAt, current)
+    const panes = await stoppedTerminals(runtime, provider, switchedAt, current, changed)
     if (!current()) {
       return result
     }
@@ -270,9 +268,6 @@ export async function usageLimitedAgents(
     return result
   } finally {
     off?.()
-    if (changed && changedPtys.get(provider) === changed) {
-      changedPtys.delete(provider)
-    }
     changed?.add(null)
   }
 }
@@ -281,6 +276,7 @@ export function watchManualAccountSwitches(runtime: Runtime, store: RuntimeStore
   if (!store) {
     return
   }
+  watchSelectionReceipts(runtime, store)
   host.manualHostSelections.set(store, (provider, accountId) => {
     const settings = store.getSettings()
     const switchedAt = settings.automaticAccountSwitchFloors?.[provider]

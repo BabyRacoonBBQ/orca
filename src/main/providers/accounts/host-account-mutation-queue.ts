@@ -54,6 +54,28 @@ export function hostSelectionId(
 type Picked = (provider: OrderedAccountProvider | 'antigravity', accountId: string | null) => void
 export const manualHostSelections = new WeakMap<object, Picked>()
 
+type SelectionListener = (
+  provider: OrderedAccountProvider,
+  picked: string | null,
+  repeat: boolean,
+  result?: object
+) => void
+export const selectionCommits = new WeakMap<object, SelectionListener>()
+export const selectionReceipts = new WeakMap<
+  object,
+  (owner: string, id: string | null) => string | undefined
+>()
+
+export async function desktopSelection<T extends object>(
+  operation: Promise<T>,
+  accountId: string | null,
+  owner?: string
+): Promise<T & { manualSwitchId?: string }> {
+  const result = await operation
+  const manualSwitchId = owner && selectionReceipts.get(result)?.(owner, accountId)
+  return manualSwitchId ? { ...result, manualSwitchId } : result
+}
+
 const KEY = 'accounts'
 
 /** Serializes one provider's account changes and keeps a person's apart from the automatic switch's. */
@@ -77,9 +99,10 @@ export class HostAccountMutationQueue {
   person<T>(change: () => Promise<T>, kind?: 'select'): Promise<T> {
     return runKeyedSerializedOperation(this.queue, KEY, async () => {
       const before = hostSelectionId(this.provider, this.store.getSettings())
+      let result: T | undefined
       let committed = false
       try {
-        const result = await change()
+        result = await change()
         committed = true
         return result
       } finally {
@@ -94,6 +117,16 @@ export class HostAccountMutationQueue {
           if (committed && kind === 'select') {
             manualHostSelections.get(this.store)?.(this.provider, picked)
           }
+        }
+        if (picked !== before || (committed && kind === 'select')) {
+          selectionCommits.get(this.store)?.(
+            this.provider,
+            picked,
+            picked === before,
+            committed && kind === 'select' && result && typeof result === 'object'
+              ? result
+              : undefined
+          )
         }
       }
     })
@@ -142,6 +175,7 @@ export class HostAccountMutationQueue {
         const after = hostSelectionId(this.provider, this.store.getSettings())
         if (after !== before) {
           this.trace(before, after, 'automatic')
+          selectionCommits.get(this.store)?.(this.provider, after, false)
         }
       }
     })

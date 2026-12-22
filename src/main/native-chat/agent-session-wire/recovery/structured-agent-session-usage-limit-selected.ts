@@ -97,10 +97,11 @@ export class SelectedAccountChats {
     provider: string,
     switchedAt: number,
     current: () => boolean,
-    assignment?: Selection['assignment']
+    assignment?: Selection['assignment'],
+    discovery?: { ids: string[]; reserved: Set<string>; auto: boolean }
   ) {
     const { deps, cold, activeCut, holds } = this.context
-    const open = this.open(provider)
+    const open = discovery?.ids ?? this.open(provider)
     await cold.readUnread(open)
     holds.beginPass(deps.now())
     const chats: NonNullable<ReturnType<SelectedAccountChats['row']>>[] = []
@@ -108,12 +109,16 @@ export class SelectedAccountChats {
       if (!current()) {
         break
       }
-      if (!deps.sessions.has(id) && !cold.has(id)) {
+      if (!deps.sessions.has(id) && !cold.has(id) && !(discovery && cold.isReady(id))) {
+        discovery?.reserved.add(id)
         continue
       }
-      const raw = await cold.readForSweep(id)
+      const raw = await cold.readForSweep(id, !!discovery)
       const read = raw !== 'unreadable' && activeCut(id, raw)
-      if (!read || !current()) {
+      if (discovery && (read || raw === 'unreadable')) {
+        discovery.reserved.add(id)
+      }
+      if (discovery?.auto || !read || !current()) {
         continue
       }
       await holds.attribute(id, deps.host, read, deps.now())
