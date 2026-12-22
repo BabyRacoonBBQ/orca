@@ -245,34 +245,39 @@ it('asks again if a sleeping chat starts before confirmation', async () => {
   }
 })
 
-it.each(['reading', 'login'])('continues through a restart after %s', async (why) => {
-  const { home, select, list, answer, store, account } = await fixture(true, 'b')
-  try {
-    const now = Date.now()
-    const offer = await list((await select('b')).manualSwitchId!)
-    if (offer.action !== 'offer') {
-      throw new Error('missing offer')
+it.each(['reading', 'login', 'another pick'])(
+  'continues through a restart after %s',
+  async (why) => {
+    const { home, select, list, answer, store, account } = await fixture(true, 'b')
+    try {
+      const now = Date.now()
+      const offer = await list((await select('b')).manualSwitchId!)
+      if (offer.action !== 'offer') {
+        throw new Error('missing offer')
+      }
+      const release = rig.holdNextStart()
+      if (why === 'reading') {
+        vi.spyOn(Date, 'now').mockReturnValue(now + 299000)
+      }
+      expect(await answer(offer.offerId)).toEqual({ action: 'admitted' })
+      await vi.waitFor(() => expect(rig.starts).toHaveBeenCalledTimes(2))
+      if (why === 'reading') {
+        vi.spyOn(Date, 'now').mockReturnValue(now + 301000)
+      } else if (why === 'another pick') {
+        await select('other')
+      } else {
+        store.updateSettings({
+          codexManagedAccounts: [{ ...account, chatgptUser: bindCodexUser(account, 'user') }]
+        })
+      }
+      release()
+      await vi.waitFor(() => expect(rig.dispatch).toHaveBeenCalledTimes(2))
+      await rig.settleAccepted(rig.dispatch.mock.calls[1][0].clientMessageId, 'continued')
+    } finally {
+      rmSync(home, { recursive: true, force: true })
     }
-    const release = rig.holdNextStart()
-    if (why === 'reading') {
-      vi.spyOn(Date, 'now').mockReturnValue(now + 299000)
-    }
-    expect(await answer(offer.offerId)).toEqual({ action: 'admitted' })
-    await vi.waitFor(() => expect(rig.starts).toHaveBeenCalledTimes(2))
-    if (why === 'reading') {
-      vi.spyOn(Date, 'now').mockReturnValue(now + 301000)
-    } else {
-      store.updateSettings({
-        codexManagedAccounts: [{ ...account, chatgptUser: bindCodexUser(account, 'user') }]
-      })
-    }
-    release()
-    await vi.waitFor(() => expect(rig.dispatch).toHaveBeenCalledTimes(2))
-    await rig.settleAccepted(rig.dispatch.mock.calls[1][0].clientMessageId, 'continued')
-  } finally {
-    rmSync(home, { recursive: true, force: true })
   }
-})
+)
 
 it('lists again when the selected home no longer overrides the login', async () => {
   const { home, select, list } = await fixture(true, 'b')

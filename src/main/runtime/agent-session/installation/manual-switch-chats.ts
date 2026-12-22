@@ -1,3 +1,5 @@
+import { STRUCTURED_AGENT_SESSION_START_WAIT_MS } from '../../../native-chat/agent-session-wire/delivery/structured-agent-session-send-settlement'
+import { withTimeoutResult } from '../../../../shared/concurrency/promise-timeout-fallback'
 import { AGENT_SESSION_RESTART_CONTINUE_TIMEOUT_MS } from '../../../../shared/agent-session/lifecycle/resume/agent-session-restart-continue-timeout'
 import { createChatOrcaSessionIdResolver } from '../../orchestration/addressing/session-lineage/canonical-orca-session-id'
 import { randomUUID } from 'node:crypto'
@@ -23,7 +25,7 @@ import { selectedAccountRoom } from './switch-target-hold'
 import type { Batch, Pick } from './manual-switch-selection'
 
 export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<string, string>) {
-  const { runtime, host, provider, current, accountId, auto, signal, repeat } = pick
+  const { runtime, host, provider, current, accountId, signal, repeat } = pick
   if (!host || (provider === 'codex' && !runtime.getAutomaticSwitchRuntime().canNameCodex())) {
     return
   }
@@ -64,22 +66,43 @@ export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<stri
   const selected = host.usageLimitContinue.selected
   let room: ReturnType<typeof quotaCheck> | undefined
   const assignment = (id: string) => [owner(id)]
-  const inspect = async (id: string, listed?: string) => {
-    const open = () => current() && isUsageLimitChatOpen(store, id)
+  const inspect = async (id: string, starting?: boolean, listed?: string) => {
+    const open = () => pick.running() && isUsageLimitChatOpen(store, id)
     const key = open() && (listed ?? keyFor(id))
     if (!key || (counted && counted.get(id) !== key)) {
       return
     }
     const waiting = { key, live: true }
-    if (host.reads.agentStarting(id) || host.reads.startWindingDown(id)) {
-      return waiting
+    const busy = () => host.reads.agentStarting(id) || host.reads.startWindingDown(id)
+    if (busy()) {
+      if (
+        !starting ||
+        !(
+          await withTimeoutResult(
+            host.reads.startAttemptsEnded(id),
+            STRUCTURED_AGENT_SESSION_START_WAIT_MS
+          )
+        ).ok ||
+        busy()
+      ) {
+        return waiting
+      }
+    }
+    const journal = starting && host.moveSession(id)?.journal
+    if (journal) {
+      const { submissions } = await journal.reads.input({ kind: 'pending-submissions' })
+      await Promise.all(
+        submissions.map(({ clientMessageId }) =>
+          host.waitForSendSettlement(id, clientMessageId, { signal, until: 'dispatched' })
+        )
+      )
     }
     const reserved = new Set<string>()
     const switchedAt = Date.now()
     const [cut] = await selected.list(provider, switchedAt, current, assignment, {
       ids: [id],
       reserved,
-      auto: auto || repeat
+      auto: pick.auto || repeat
     })
     if (reserved.size) {
       const usable = cut?.eligible && (await (room ??= quotaCheck(pick)))
@@ -88,7 +111,8 @@ export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<stri
         return {
           key,
           live: false,
-          run: () => selected.enqueue({ provider, switchedAt, current, assignment, usable, cutIds })
+          run: () =>
+            selected.enqueue({ provider, switchedAt, current: open, assignment, usable, cutIds })
         }
       }
       return
@@ -143,7 +167,7 @@ export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<stri
           queue,
           accountId,
           deadline: Date.now() + AGENT_SESSION_RESTART_CONTINUE_TIMEOUT_MS,
-          signal,
+          signal: host.moveSignal(),
           current: open,
           operationId: createStructuredAgentSessionOperationId(randomUUID),
           beginChatWorkerMove: runtime.beginChatWorkerMove,
@@ -153,14 +177,11 @@ export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<stri
             provider,
             selectedId: accountId,
             executionHostId: LOCAL_EXECUTION_HOST_ID,
-            autoSwitch: auto,
+            autoSwitch: pick.auto,
             hostCredentials: true,
             availability: new Map([[accountId, 'available']])
           }
         })
-        if (result.outcome === 'refused' && result.reason === 'send-in-progress') {
-          return 'send-in-progress'
-        }
         return result.outcome === 'interrupted-unconfirmed' ? 'may have continued' : result.outcome
       }
     }
@@ -168,7 +189,7 @@ export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<stri
   for (const id of ids) {
     const listed = counted ? undefined : keyFor(id)
     if (counted || listed) {
-      rows.set(id, () => inspect(id, listed || undefined))
+      rows.set(id, (starting) => inspect(id, starting, listed || undefined))
     }
   }
   if (rows.size) {
@@ -191,7 +212,7 @@ export async function quotaCheck(pick: Pick) {
     const now = Date.now()
     return (
       source !== accountId &&
-      current() &&
+      pick.running() &&
       adapter?.targetHold?.(accountId, demand, now) === undefined &&
       room(demand, now)
     )
