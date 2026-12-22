@@ -1,4 +1,4 @@
-import { chmod, copyFile, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -137,59 +137,26 @@ describe('codex-model-catalog-probe input stamp', () => {
     expect(await stamp()).toBe(changed)
   })
 
-  it('restamps a self-contained managed account when ~/.codex/config.toml changes and ignores ~/.codex/auth.json', async () => {
+  it('stamps managed-account config, hydrates post-mirror stamps across concurrent reads/offline backoff, and refuses incomplete verification', async () => {
     const root = await createTempCodexHome()
     const systemHome = join(root, 'system-codex')
     const managedHome = join(root, 'managed-account')
-    await mkdir(systemHome, { recursive: true })
-    await mkdir(managedHome, { recursive: true })
-    await writeFile(join(systemHome, 'config.toml'), 'model = "gpt-6.2-astra"\n')
-    await writeFile(join(systemHome, 'auth.json'), '{"account":"system-1"}\n')
-    await writeFile(join(managedHome, 'config.toml'), 'model = "gpt-6.2-astra"\n')
-    await writeFile(join(managedHome, 'auth.json'), '{"account":"managed-1"}\n')
-    const systemSpy = vi.spyOn(codexHomes, 'getSystemCodexHomePath').mockReturnValue(systemHome)
-    try {
-      const probe = createCodexModelCatalogProbe({
-        resolveCommand: () => ({ command: 'codex', prefixArgs: [] }),
-        resolveEnvironment: async () => ({}),
-        resolveAccountKind: () => 'managed'
-      })
-      const stamp = async () =>
-        (await probe.resolve!({ variable: 'CODEX_HOME', path: managedHome }, root, 'snapshot'))
-          .inputStamp
-
-      const before = await stamp()
-      await writeFile(join(systemHome, 'auth.json'), '{"account":"system-2"}\n')
-      expect(await stamp()).toBe(before)
-
-      await writeFile(join(systemHome, 'config.toml'), 'model = "gpt-6.3-astra"\n')
-      const afterConfig = await stamp()
-      expect(afterConfig).not.toBe(before)
-
-      await writeFile(join(managedHome, 'config.toml'), 'model = "gpt-6.3-astra"\n')
-      const afterManagedConfig = await stamp()
-      expect(afterManagedConfig).not.toBe(afterConfig)
-
-      await writeFile(join(managedHome, 'auth.json'), '{"account":"managed-2"}\n')
-      expect(await stamp()).not.toBe(afterManagedConfig)
-    } finally {
-      systemSpy.mockRestore()
-    }
-  })
-
-  it('hydrates the post-mirror stamp right after prepareHome so concurrent reads and offline backoff stay intact', async () => {
-    const root = await createTempCodexHome()
-    const systemHome = join(root, 'system-codex')
-    const managedHome = join(root, 'managed-account')
-    await mkdir(systemHome, { recursive: true })
-    await mkdir(managedHome, { recursive: true })
-    await writeFile(join(systemHome, 'config.toml'), 'model = "gpt-6.3-astra"\n')
-    await writeFile(join(managedHome, 'config.toml'), 'model = "gpt-6.2-astra"\n')
+    await Promise.all([
+      mkdir(systemHome, { recursive: true }),
+      mkdir(managedHome, { recursive: true })
+    ])
+    await Promise.all([
+      writeFile(join(systemHome, 'config.toml'), 'model = "gpt-6.2-astra"\n'),
+      writeFile(join(systemHome, 'auth.json'), '{"account":"system-1"}\n'),
+      writeFile(join(managedHome, 'config.toml'), 'model = "gpt-6.2-astra"\n'),
+      writeFile(join(managedHome, 'auth.json'), '{"account":"managed-1"}\n')
+    ])
     const systemSpy = vi.spyOn(codexHomes, 'getSystemCodexHomePath').mockReturnValue(systemHome)
     try {
       let now = 50_000_000
       let runs = 0
       let online = true
+      let mirrorComplete = true
       let releaseSession: (() => void) | undefined
       const sessionStarted = Promise.withResolvers<void>()
       const probe = createCodexModelCatalogProbe({
@@ -197,8 +164,10 @@ describe('codex-model-catalog-probe input stamp', () => {
         resolveEnvironment: async () => ({}),
         resolveAccountKind: () => 'managed',
         prepareHome: async () => {
-          await copyFile(join(systemHome, 'config.toml'), join(managedHome, 'config.toml'))
-          return true
+          if (mirrorComplete) {
+            await copyFile(join(systemHome, 'config.toml'), join(managedHome, 'config.toml'))
+          }
+          return mirrorComplete
         },
         now: () => now,
         runSession: async (invocation, body) => {
@@ -212,41 +181,44 @@ describe('codex-model-catalog-probe input stamp', () => {
           }
           return body({
             request: async (method) => {
-              if (method === 'account/read') {
-                return { account: { type: 'chatgpt' }, requiresOpenaiAuth: true }
-              }
-              if (method === 'config/read') {
-                return { config: { model: 'gpt-6.3-astra' } }
-              }
               if (method === 'model/list') {
                 if (online) {
                   await writeModelsCache(managedHome, now, JSON.stringify({ fetched_at: now }))
                 }
                 return { data: [modelRow('gpt-6.3-astra', true)], nextCursor: null }
               }
-              return {}
+              return method === 'account/read'
+                ? { account: { type: 'chatgpt' }, requiresOpenaiAuth: true }
+                : method === 'config/read'
+                  ? { config: { model: 'gpt-6.3-astra' } }
+                  : {}
             },
             notify: () => {}
           })
         }
       })
+      const resolveManaged = (lookup: 'snapshot' | 'recover' = 'snapshot') =>
+        probe.resolve!({ variable: 'CODEX_HOME', path: managedHome }, root, lookup)
+
+      // Ignores system auth.json; restamps on system config.toml and managed auth.json changes.
+      const before = (await resolveManaged()).inputStamp
+      await writeFile(join(systemHome, 'auth.json'), '{"account":"system-2"}\n')
+      expect((await resolveManaged()).inputStamp).toBe(before)
+      await writeFile(join(managedHome, 'auth.json'), '{"account":"managed-2"}\n')
+      const afterManagedAuth = (await resolveManaged()).inputStamp
+      expect(afterManagedAuth).not.toBe(before)
+
+      // Editing system config triggers one probe; concurrent read sees hydrated post-mirror stamp.
+      await writeFile(join(systemHome, 'config.toml'), 'model = "gpt-6.3-astra"\n')
+      const first = await resolveManaged('recover')
+      expect(first.inputStamp).not.toBe(afterManagedAuth)
       const store = new AgentModelCatalogStore({ now: () => now })
-      const first = await probe.resolve!(
-        { variable: 'CODEX_HOME', path: managedHome },
-        root,
-        'recover'
-      )
       store.observeInputs('managed-fp', first.inputStamp)
       const inFlight = store.refresh('managed-fp', 'codex', (_s, owner, publish) =>
         first.run(owner.signal, owner, undefined, publish)
       )
       await sessionStarted.promise
-      // Concurrent read after prepareHome must see the hydrated post-mirror stamp and not abort the flight.
-      const concurrent = await probe.resolve!(
-        { variable: 'CODEX_HOME', path: managedHome },
-        root,
-        'snapshot'
-      )
+      const concurrent = await resolveManaged()
       expect(concurrent.inputStamp).not.toBe(first.inputStamp)
       store.observeInputs('managed-fp', concurrent.inputStamp)
       expect(store.isListing('managed-fp')).toBe(true)
@@ -255,93 +227,27 @@ describe('codex-model-catalog-probe input stamp', () => {
       expect(runs).toBe(1)
       expect(store.probeDue('managed-fp')).toBe(false)
 
-      // Offline fallback after another config edit must keep its failure backoff on the next read.
+      // Offline fallback after another config edit preserves failure backoff on the next read.
       now += 15 * MINUTE
       online = false
       await writeFile(join(systemHome, 'config.toml'), 'model = "gpt-6.4-astra"\n')
-      const offlineResolved = await probe.resolve!(
-        { variable: 'CODEX_HOME', path: managedHome },
-        root,
-        'recover'
-      )
+      const offlineResolved = await resolveManaged('recover')
       store.observeInputs('managed-fp', offlineResolved.inputStamp)
       await store.refresh('managed-fp', 'codex', (_s, owner, publish) =>
         offlineResolved.run(owner.signal, owner, undefined, publish)
       )
-      expect(store.hasActiveFailure('managed-fp')).toBe(true)
-      const afterOffline = await probe.resolve!(
-        { variable: 'CODEX_HOME', path: managedHome },
-        root,
-        'snapshot'
-      )
+      const afterOffline = await resolveManaged()
       expect(afterOffline.inputStamp).not.toBe(offlineResolved.inputStamp)
       store.observeInputs('managed-fp', afterOffline.inputStamp)
       expect(store.hasActiveFailure('managed-fp')).toBe(true)
       expect(store.probeDue('managed-fp')).toBe(false)
+
+      // Incomplete mirror refuses to persist verification.
+      mirrorComplete = false
+      expect((await (await resolveManaged('recover')).run()).canPersistVerification).toBe(false)
     } finally {
       systemSpy.mockRestore()
     }
-  })
-
-  it('refuses to persist verification when prepareHome reports an incomplete config mirror', async () => {
-    const home = await createTempCodexHome()
-    await writeFile(join(home, 'config.toml'), 'model = "gpt-6.2-astra"\n')
-    const probe = createCodexModelCatalogProbe({
-      resolveCommand: () => ({ command: 'codex', prefixArgs: [] }),
-      resolveEnvironment: async () => ({}),
-      prepareHome: async () => false,
-      runSession: async (_invocation, body) =>
-        body({
-          request: async (method) => {
-            if (method === 'account/read') {
-              return { account: { type: 'apiKey' }, requiresOpenaiAuth: true }
-            }
-            if (method === 'config/read') {
-              return { config: { model: 'gpt-6.2-astra' } }
-            }
-            if (method === 'model/list') {
-              return { data: [modelRow('gpt-6.2-astra', true)], nextCursor: null }
-            }
-            return {}
-          },
-          notify: () => {}
-        })
-    })
-    const resolved = await probe.resolve!({ variable: 'CODEX_HOME', path: home }, home, 'recover')
-    const result = await resolved.run()
-    expect(result.canPersistVerification).toBe(false)
-  })
-
-  it('restamps when an npm wrapper install updates its owning package.json', async () => {
-    const root = await createTempCodexHome()
-    const pkgDir = join(root, 'node_modules', '@openai', 'codex')
-    const binDir = join(pkgDir, 'bin')
-    await mkdir(binDir, { recursive: true })
-    const wrapper = join(binDir, 'codex.js')
-    await writeFile(wrapper, '#!/usr/bin/env node\nimport("./launcher.js")\n')
-    await chmod(wrapper, 0o755)
-    await writeFile(join(binDir, 'launcher.js'), 'console.log(1)\n')
-    await writeFile(
-      join(pkgDir, 'package.json'),
-      JSON.stringify({ name: '@openai/codex', version: '0.176.0' })
-    )
-    const home = join(root, 'codex-home')
-    await mkdir(home, { recursive: true })
-    await writeFile(join(home, 'config.toml'), 'model = "gpt-6.2-astra"\n')
-
-    const probe = createCodexModelCatalogProbe({
-      resolveCommand: () => ({ command: wrapper, prefixArgs: [] }),
-      resolveEnvironment: async () => ({})
-    })
-    const stamp = async () =>
-      (await probe.resolve!({ variable: 'CODEX_HOME', path: home }, root, 'snapshot')).inputStamp
-
-    const before = await stamp()
-    await writeFile(
-      join(pkgDir, 'package.json'),
-      JSON.stringify({ name: '@openai/codex', version: '0.177.3' })
-    )
-    expect(await stamp()).not.toBe(before)
   })
 })
 

@@ -81,36 +81,32 @@ export async function codexProjectConfigIsolationArgs(dir: string): Promise<stri
 export async function createCodexCatalogInputStamper(input: {
   command: string
   prefixArgs: readonly string[]
-  cwd: string | undefined
-  listIn: string | undefined
-  launchDirectory: string | undefined
+  cwd?: string
+  listIn?: string
+  launchDirectory?: string
   env: Record<string, string>
-  environment: NodeJS.ProcessEnv | undefined
+  environment?: NodeJS.ProcessEnv
   accountHomePath: string
-  accountKind: string | undefined
-}): Promise<{
-  isManagedAccount: boolean
-  initialStamp: string
-  /** Returns the post-mirror stamp only when system config did not change after resolve(). */
-  stampAfterPrepare: () => Promise<string | null>
-}> {
+  accountKind?: string
+}) {
+  const { accountHomePath } = input
   const isSharedMirror =
-    normalizeRuntimePathForComparison(input.accountHomePath) ===
+    normalizeRuntimePathForComparison(accountHomePath) ===
     normalizeRuntimePathForComparison(resolveOrcaManagedCodexHomePath())
   const isManagedAccount = !isSharedMirror && input.accountKind === 'managed'
-  const configSourceHome =
-    isSharedMirror || isManagedAccount ? getSystemCodexHomePath() : input.accountHomePath
-  const systemConfigPath = join(configSourceHome, 'config.toml')
+  const systemHome = getSystemCodexHomePath()
+  const systemConfigPath = join(
+    isSharedMirror || isManagedAccount ? systemHome : accountHomePath,
+    'config.toml'
+  )
   const configFiles = isManagedAccount
-    ? [...new Set([systemConfigPath, join(input.accountHomePath, 'config.toml')])]
+    ? [...new Set([systemConfigPath, join(accountHomePath, 'config.toml')])]
     : [systemConfigPath]
   const stampEnv = input.launchDirectory
     ? envWithPathRelativeTo(input.env, input.launchDirectory)
     : input.env
   const credentialFiles = (
-    isSharedMirror
-      ? [...new Set([getSystemCodexHomePath(), input.accountHomePath])]
-      : [input.accountHomePath]
+    isSharedMirror ? [...new Set([systemHome, accountHomePath])] : [accountHomePath]
   ).map((home) => join(home, 'auth.json'))
   const compute = async (): Promise<{ stamp: string; systemConfig: Buffer | null }> => {
     let systemConfig: Buffer | null = null
@@ -128,8 +124,7 @@ export async function createCodexCatalogInputStamper(input: {
           systemConfig = bytes
         }
       },
-      // Codex resolves the catalog file against config.toml's folder and reads it at launch.
-      // Its `~` is $HOME on POSIX but the profile folder on Windows, where HOME is ignored.
+      // Codex resolves model_catalog_json against config.toml's folder (~ is profile on Windows).
       referencedFileFor: (bytes, file) => {
         const path = readCodexTopLevelString(bytes.toString('utf8'), 'model_catalog_json')
         const home =
@@ -145,7 +140,7 @@ export async function createCodexCatalogInputStamper(input: {
   return {
     isManagedAccount,
     initialStamp: initial.stamp,
-    stampAfterPrepare: async () => {
+    stampAfterPrepare: async (): Promise<string | null> => {
       const next = await compute()
       const unchanged =
         initial.systemConfig === null
