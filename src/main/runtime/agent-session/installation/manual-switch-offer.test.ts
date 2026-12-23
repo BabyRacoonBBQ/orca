@@ -139,7 +139,7 @@ it('returns the desktop receipt before the Claude selection queue settles', asyn
         claudeAiOauth: {
           accessToken: 'x',
           refreshToken: 'y',
-          expiresAt: Date.now() + 900000,
+          expiresAt: Number.MAX_SAFE_INTEGER,
           scopes: ['user:inference'],
           subscriptionType: 'max'
         }
