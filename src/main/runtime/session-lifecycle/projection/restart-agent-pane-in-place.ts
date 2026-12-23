@@ -177,6 +177,7 @@ export abstract class OrcaRuntimeWithRestartAgentPaneInPlace extends OrcaRuntime
         })
         releaseRestart = stopResult.release
         stopped = stopResult.stopped
+        restorable &&= stopResult.ok && !stopResult.keptOldAccount
         if (!stopResult.ok) {
           claim.settleFailure(false)
           if (stopped) {
