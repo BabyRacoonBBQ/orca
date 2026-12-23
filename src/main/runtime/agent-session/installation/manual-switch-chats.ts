@@ -1,4 +1,4 @@
-import { STRUCTURED_AGENT_SESSION_START_WAIT_MS } from '../../../native-chat/agent-session-wire/delivery/structured-agent-session-send-settlement'
+import { STRUCTURED_AGENT_SESSION_START_WAIT_MS as startWait } from '../../../native-chat/agent-session-wire/delivery/structured-agent-session-send-settlement'
 import { withTimeoutResult } from '../../../../shared/concurrency/promise-timeout-fallback'
 import { AGENT_SESSION_RESTART_CONTINUE_TIMEOUT_MS } from '../../../../shared/agent-session/lifecycle/resume/agent-session-restart-continue-timeout'
 import { createChatOrcaSessionIdResolver } from '../../orchestration/addressing/session-lineage/canonical-orca-session-id'
@@ -66,36 +66,28 @@ export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<stri
   const selected = host.usageLimitContinue.selected
   let room: ReturnType<typeof quotaCheck> | undefined
   const assignment = (id: string) => [owner(id)]
-  const inspect = async (id: string, starting?: boolean, listed?: string) => {
+  const inspect = async (id: string, listed?: string) => {
     const open = () => pick.running() && isUsageLimitChatOpen(store, id)
     const key = open() && (listed ?? keyFor(id))
     if (!key || (counted && counted.get(id) !== key)) {
       return
     }
-    const waiting = { key, live: true }
-    const busy = () => host.reads.agentStarting(id) || host.reads.startWindingDown(id)
-    if (busy()) {
-      if (
-        !starting ||
-        !(
-          await withTimeoutResult(
-            host.reads.startAttemptsEnded(id),
-            STRUCTURED_AGENT_SESSION_START_WAIT_MS
-          )
-        ).ok ||
-        busy()
-      ) {
-        return waiting
+    const busy = host.reads.agentStarting(id) || host.reads.startWindingDown(id)
+    const wait = async () => {
+      if (busy) {
+        await withTimeoutResult(host.reads.startAttemptsEnded(id), startWait)
       }
-    }
-    const journal = starting && host.moveSession(id)?.journal
-    if (journal) {
-      const { submissions } = await journal.reads.input({ kind: 'pending-submissions' })
+      signal.throwIfAborted()
+      const submissions = (await host.moveSession(id)?.journal.reads.pendingSubmissions()) ?? []
       await Promise.all(
         submissions.map(({ clientMessageId }) =>
           host.waitForSendSettlement(id, clientMessageId, { signal, until: 'dispatched' })
         )
       )
+    }
+    const waiting = { key, live: true, wait }
+    if (busy) {
+      return waiting
     }
     const reserved = new Set<string>()
     const switchedAt = Date.now()
@@ -111,8 +103,7 @@ export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<stri
         return {
           key,
           live: false,
-          run: () =>
-            selected.enqueue({ provider, switchedAt, current: open, assignment, usable, cutIds })
+          run: () => selected.enqueue({ provider, switchedAt, current, assignment, usable, cutIds })
         }
       }
       return
@@ -189,15 +180,14 @@ export async function discoverChats(pick: Pick, batch: Batch, counted?: Map<stri
   for (const id of ids) {
     const listed = counted ? undefined : keyFor(id)
     if (counted || listed) {
-      rows.set(id, (starting) => inspect(id, starting, listed || undefined))
+      rows.set(id, () => inspect(id, listed || undefined))
     }
   }
   if (rows.size) {
     await selected.prepare(counted ? [] : [...rows.keys()])
-    batch.running = () =>
-      host.startingSessionIds().some((id) => rows.has(id)) ||
-      Array.from(rows.keys()).some((id) => host.agentRunning(id))
   }
+  batch.running = (keys) =>
+    host.startingSessionIds().some((id) => keys.has(id)) || [...keys.keys()].some(host.agentRunning)
 }
 
 export async function quotaCheck(pick: Pick) {

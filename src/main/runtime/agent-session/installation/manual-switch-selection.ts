@@ -115,12 +115,12 @@ export function capturePick(
   }
 }
 
-type Inspect = (
-  starting?: boolean
-) => Promise<{ key: string; live: boolean; run?: () => Promise<unknown> } | undefined>
+type Row = { key: string; live: boolean; run?: () => Promise<unknown>; wait?: () => Promise<void> }
+type Inspect = (starting?: boolean) => Promise<Row | undefined>
 export type Batch = {
   rows: Map<string, Inspect>
-  running?: () => boolean
+  running?: (keys: Map<string, string>) => boolean
+  prepare?: (id: string) => Promise<unknown> | undefined
   release?: () => void
   counts?: (keys: Map<string, string>) => Record<string, number>
 }
