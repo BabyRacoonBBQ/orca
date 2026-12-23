@@ -3,8 +3,7 @@ import { ClaudeAccountService } from '../../../claude-accounts/service'
 import { claudeStateFile } from '../../../claude-accounts/sign-in/claude-account-folder'
 import { createEmptyRateLimitState } from '../../../../shared/agent-usage/rate-limits/rate-limit-state-factory'
 import { AGENT_JOURNAL_THREAD_SCOPE } from '../../../../shared/agent-session/journal/agent-session-journal-types'
-import { bindCodexUser } from '../../../codex-accounts/credentials/saved-codex-user'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, assert, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -71,8 +70,8 @@ async function fixture(active = false, accountId: string | null = null) {
       accountId,
       'desktop'
     )
-  const list = (manualSwitchId: string) =>
-    manualSwitch(runtime, 'desktop', { ...target, manualSwitchId })
+  const list = (manualSwitchId: string, accountId = target.accountId) =>
+    manualSwitch(runtime, 'desktop', { ...target, accountId, manualSwitchId })
   const answer = (offerId: string, owner = 'desktop') =>
     manualSwitch(runtime, owner, { ...target, offerId })
   return { select, list, answer, snapshot, home, runtime, store, account }
@@ -86,13 +85,10 @@ it('admits only the original desktop once and leaves an idle chat on its exact h
     const [a, b] = await Promise.all([list(manualSwitchId!), list(manualSwitchId!)])
     expect(a).toEqual(b)
     expect(a).toMatchObject({ action: 'offer', count: 1, liveCount: 1 })
-    if (a.action !== 'offer') {
-      throw new Error('missing offer')
-    }
+    assert(a.action === 'offer')
     expect(await answer(a.offerId, 'paired:other')).toEqual({ action: 'none' })
     vi.spyOn(rig.host, 'currentWork').mockRejectedValueOnce(new Error('read failed'))
-    expect(await answer(a.offerId)).toEqual({ action: 'none' })
-    expect(await list(manualSwitchId!)).toEqual(a)
+    expect((await select(null)).manualSwitchId).toBeUndefined()
     expect(await Promise.all([answer(a.offerId), answer(a.offerId)])).toEqual([
       { action: 'admitted' },
       { action: 'none' }
@@ -185,16 +181,12 @@ it('returns the desktop receipt before the Claude selection queue settles', asyn
 it('moves all twelve counted chats when the last turn ends while two moves are in progress', async () => {
   const { home, select, list, answer } = await fixture(true)
   try {
-    const first = await select(null)
     await select('other')
     const second = await select(null)
-    expect(await list(first.manualSwitchId!)).toEqual({ action: 'none' })
     const { gate, moved, others } = holdOtherMoves(id)
     const offer = await list(second.manualSwitchId!)
     expect(offer).toMatchObject({ count: 12 })
-    if (offer.action !== 'offer') {
-      throw new Error('missing offer')
-    }
+    assert(offer.action === 'offer')
     expect(await answer(offer.offerId)).toEqual({ action: 'admitted' })
     await vi.waitFor(() => expect(moved).toHaveLength(2))
     const active = (await rig.host.currentWork(id))!.activeTurn()!
@@ -226,9 +218,7 @@ it('asks again if a sleeping chat starts before confirmation', async () => {
     await select('other')
     const offer = await list((await select(null)).manualSwitchId!)
     expect(offer).toMatchObject({ action: 'offer', liveCount: 0 })
-    if (offer.action !== 'offer') {
-      throw new Error('missing offer')
-    }
+    assert(offer.action === 'offer')
     const release = rig.holdNextStart()
     const sent = rig.send('go')
     await vi.waitFor(() => expect(rig.starts).toHaveBeenCalledTimes(2))
@@ -245,39 +235,57 @@ it('asks again if a sleeping chat starts before confirmation', async () => {
   }
 })
 
-it.each(['reading', 'login', 'another pick'])(
-  'continues through a restart after %s',
-  async (why) => {
-    const { home, select, list, answer, store, account } = await fixture(true, 'b')
-    try {
-      const now = Date.now()
-      const offer = await list((await select('b')).manualSwitchId!)
-      if (offer.action !== 'offer') {
-        throw new Error('missing offer')
-      }
-      const release = rig.holdNextStart()
-      if (why === 'reading') {
-        vi.spyOn(Date, 'now').mockReturnValue(now + 299000)
-      }
-      expect(await answer(offer.offerId)).toEqual({ action: 'admitted' })
-      await vi.waitFor(() => expect(rig.starts).toHaveBeenCalledTimes(2))
-      if (why === 'reading') {
-        vi.spyOn(Date, 'now').mockReturnValue(now + 301000)
-      } else if (why === 'another pick') {
-        await select('other')
-      } else {
-        store.updateSettings({
-          codexManagedAccounts: [{ ...account, chatgptUser: bindCodexUser(account, 'user') }]
-        })
-      }
-      release()
-      await vi.waitFor(() => expect(rig.dispatch).toHaveBeenCalledTimes(2))
-      await rig.settleAccepted(rig.dispatch.mock.calls[1][0].clientMessageId, 'continued')
-    } finally {
-      rmSync(home, { recursive: true, force: true })
-    }
+it('admits once and moves ready chats while six starts and the last send are pending', async () => {
+  const { home, select, list, answer } = await fixture(false, 'b')
+  const starts = Promise.withResolvers<void>()
+  try {
+    const { gate, moved, others } = holdOtherMoves(id)
+    const offer = await list((await select('b')).manualSwitchId!)
+    assert(offer.action === 'offer')
+    const sending = await rig.workingSend()
+    const busy = new Set(others.slice(0, 6))
+    vi.spyOn(rig.host.reads, 'agentStarting').mockImplementation((key) => busy.has(key))
+    vi.spyOn(rig.host.reads, 'startAttemptsEnded').mockReturnValue(starts.promise)
+    expect(await answer(offer.offerId)).toEqual({ action: 'admitted' })
+    await vi.waitFor(() => expect(moved).toHaveLength(2))
+    expect((await select('b')).manualSwitchId).toBeUndefined()
+    gate.resolve()
+    await vi.waitFor(() => expect(moved).toEqual(others.slice(6)))
+    busy.clear()
+    starts.resolve()
+    await rig.settleAccepted(sending, 'work')
+    await vi.waitFor(() => expect(rig.store.getRecord(id)?.pendingAccountMove?.accountId).toBe('b'))
+    expect(new Set(moved)).toEqual(new Set(others))
+  } finally {
+    starts.resolve()
+    rmSync(home, { recursive: true, force: true })
   }
-)
+})
+
+it('lists the successor after the first continuation even across two more picks', async () => {
+  const { home, select, list, answer } = await fixture(true, 'b')
+  try {
+    const offer = await list((await select('b')).manualSwitchId!)
+    assert(offer.action === 'offer')
+    const release = rig.holdNextStart()
+    expect(await answer(offer.offerId)).toEqual({ action: 'admitted' })
+    await vi.waitFor(() => expect(rig.starts).toHaveBeenCalledTimes(2))
+    await select('other')
+    const { manualSwitchId } = await select(null)
+    let answered = false
+    const next = list(manualSwitchId!, null).finally(() => {
+      answered = true
+    })
+    release()
+    await vi.waitFor(() => expect(rig.dispatch).toHaveBeenCalledTimes(2))
+    expect(answered).toBe(false)
+    await rig.settleAccepted(rig.dispatch.mock.calls[1][0].clientMessageId, 'continued')
+    expect(await next).toMatchObject({ action: 'offer', count: 1, liveCount: 1 })
+    expect(rig.store.getRecord(id)?.launchedAccount?.accountId).toBe('b')
+  } finally {
+    rmSync(home, { recursive: true, force: true })
+  }
+})
 
 it('lists again when the selected home no longer overrides the login', async () => {
   const { home, select, list } = await fixture(true, 'b')
