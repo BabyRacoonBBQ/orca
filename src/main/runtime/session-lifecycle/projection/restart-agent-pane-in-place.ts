@@ -46,6 +46,7 @@ export abstract class OrcaRuntimeWithRestartAgentPaneInPlace extends OrcaRuntime
     let stopped = false
     let held: AgentSessionResumeClaim | null = null
     let dispatched = false
+    let restorable = false
     try {
       const starter = this.paneStarter()
       const opening = starter.pending(paneRef)
@@ -59,17 +60,11 @@ export abstract class OrcaRuntimeWithRestartAgentPaneInPlace extends OrcaRuntime
       // Resolved before the stop, so nothing after it can leave the pane without its agent.
       const { providerSession } = session
       const ownPaneKey = makePaneKey(tabId, leafId)
-      const worker = session.alreadyAtRest
-        ? (session.worker ??
-          this.capturePaneRestartWorker({
-            pty,
-            paneKey: ownPaneKey,
-            agent: session.agent,
-            session: providerSession
-          }))
-        : manual
-          ? session.worker
-          : undefined
+      let worker = manual || session.alreadyAtRest ? session.worker : undefined
+      if (session.alreadyAtRest && !worker) {
+        const pane = { pty, paneKey: ownPaneKey, agent: session.agent, session: providerSession }
+        worker = this.capturePaneRestartWorker(pane)
+      }
       const resume = await this.resolvePaneRestart(pty, session)
       if (!resume) {
         return { ok: false, reason: 'no_resume_command' }
@@ -99,7 +94,10 @@ export abstract class OrcaRuntimeWithRestartAgentPaneInPlace extends OrcaRuntime
       const resumeRecord = await this.sleepResumeRecords
         .capture(pty.worktreeId, new Set([ptyId]))
         .catch(() => null)
-      if (manual && !retainManualResume(resumeRecord, pty, ownPaneKey, session)) {
+      restorable =
+        !!(manual || session.sameAccount) &&
+        retainManualResume(resumeRecord, pty, ownPaneKey, session)
+      if (manual && !restorable) {
         return refuse('resume_conflict')
       }
       const seedCapture = await this.restartHistory(ptyId, !!manual)
@@ -307,7 +305,7 @@ export abstract class OrcaRuntimeWithRestartAgentPaneInPlace extends OrcaRuntime
     } finally {
       this.agentPaneRestartsByPaneKey.delete(key)
       finishReplacement?.(replacement ?? (!stopped && pty.connected ? ptyId : undefined))
-      if (stopped && !dispatched && session.sameAccount && !isHostStoppingOrShuttingDown()) {
+      if (restorable && stopped && !dispatched && !isHostStoppingOrShuttingDown()) {
         await this.ensureRestoredPaneStarted(paneRef).catch(() => null)
       }
     }

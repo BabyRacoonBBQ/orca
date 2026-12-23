@@ -24,15 +24,20 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
     return
   }
   const { paneMover: mover } = runtime.getAutomaticSwitchRuntime()
-  const scan = () => {
-    batch.release?.()
+  const scan = async () => {
     const changed = new Set<string | null>()
     const off = runtime.watchPtyChanges((id) => changed.add(id))
     batch.release = () => {
       off()
       changed.add(null)
     }
-    return withTimeout(mover.holders.scan(provider, terminal, target, changed), timeout, undefined)
+    const pending = mover.holders.scan(provider, terminal, target, changed)
+    const found = await withTimeout(pending, timeout, undefined)
+    if (!found) {
+      batch.release()
+      batch.release = undefined
+    }
+    return found
   }
   let inventory: ReturnType<typeof scan> | undefined
   const read = () =>
@@ -57,12 +62,8 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
     }
     const pane = terminal.paneForKey?.(paneKey)
     const row = runtime.agentTransitions.latestRow(paneKey)
-    if (
-      !pane?.session ||
-      pane.agent !== provider ||
-      row?.structuredHost ||
-      row?.providerSessionOnly
-    ) {
+    const excluded = row?.structuredHost || row?.providerSessionOnly
+    if (!pane?.session || pane.agent !== provider || excluded) {
       return
     }
     const { session, pty } = pane
