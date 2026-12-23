@@ -88,10 +88,8 @@ export abstract class OrcaRuntimeWithRestartAgentPaneInPlace extends OrcaRuntime
         claim.settleFailure(false)
         return { ok: false, reason }
       }
-      const liveElsewhere = (): Promise<boolean> =>
-        resumed
-          ? this.isProviderSessionLiveInAnotherPane(resumed, ownPaneKey).catch(() => true)
-          : Promise.resolve(false)
+      const liveElsewhere = () =>
+        resumed && this.isProviderSessionLiveInAnotherPane(resumed, ownPaneKey).catch(() => true)
       if (await liveElsewhere()) {
         return refuse(manual ? 'shared_session' : 'busy')
       }
@@ -283,8 +281,8 @@ export abstract class OrcaRuntimeWithRestartAgentPaneInPlace extends OrcaRuntime
         claim.settleFailure(dispatched)
         return await failedStart()
       } catch (error) {
-        const failed = paneStartRejected(error, !!manual && !committed)
-        claim.settleFailure(dispatched && !failed, error)
+        dispatched &&= !paneStartRejected(error, !!manual && !committed)
+        claim.settleFailure(dispatched, error)
         console.warn('[runtime] could not restart an agent pane in place', { ptyId, error })
         if (manual && !manual.stopBegan) {
           return refuse('preflight_failed')
@@ -309,6 +307,9 @@ export abstract class OrcaRuntimeWithRestartAgentPaneInPlace extends OrcaRuntime
     } finally {
       this.agentPaneRestartsByPaneKey.delete(key)
       finishReplacement?.(replacement ?? (!stopped && pty.connected ? ptyId : undefined))
+      if (stopped && !dispatched && session.sameAccount && !isHostStoppingOrShuttingDown()) {
+        await this.ensureRestoredPaneStarted(paneRef).catch(() => null)
+      }
     }
   }
 }

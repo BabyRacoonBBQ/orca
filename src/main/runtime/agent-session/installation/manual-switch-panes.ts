@@ -1,5 +1,5 @@
-import { awaitWithinDeadline } from '../../../../shared/concurrency/promise-timeout-fallback'
-import { TERMINAL_LIMIT_FOLLOWUP_TIMEOUT_MS } from '../../session-lifecycle/projection/automatic-pane-move'
+import { withTimeout } from '../../../../shared/concurrency/promise-timeout-fallback'
+import { TERMINAL_LIMIT_FOLLOWUP_TIMEOUT_MS as timeout } from '../../session-lifecycle/projection/automatic-pane-move'
 import { inspectManualPaneMove } from '../../session-lifecycle/projection/manual-pane-move'
 import { discoverChats, quotaCheck } from './manual-switch-chats'
 import type { Batch, Pick } from './manual-switch-selection'
@@ -13,41 +13,31 @@ export async function discoverSessions(pick: Pick, batch: Batch, counted?: Map<s
   batch.counts = (keys) => ({ terminalCount: [...keys.keys()].filter(isPane).length })
   if (!pick.repeat && pick.current()) {
     const panes = counted && [...counted.keys()].filter(isPane).map((id) => id.slice(prefix.length))
-    if (!panes || panes.length) {
-      await discoverPanes(pick, batch, panes)
-    }
+    await discoverPanes(pick, batch, panes)
   }
 }
 
 export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]) {
   const { runtime, adapter, route: target, provider, current } = pick
   const terminal = adapter?.terminal
-  if (!terminal?.resumes || !terminal.paneForKey) {
+  if (!terminal?.resumes || !terminal.paneForKey || counted?.length === 0) {
     return
   }
   const { paneMover: mover } = runtime.getAutomaticSwitchRuntime()
-  const scan = async () => {
+  const scan = () => {
+    batch.release?.()
     const changed = new Set<string | null>()
     const off = runtime.watchPtyChanges((id) => changed.add(id))
     batch.release = () => {
       off()
       changed.add(null)
     }
-    const found = await awaitWithinDeadline(
-      mover.holders.scan(provider, terminal, target, changed),
-      Date.now() + TERMINAL_LIMIT_FOLLOWUP_TIMEOUT_MS,
-      Date.now
-    )
-    if (found.ok) {
-      return found.value
-    }
-    batch.release()
-    batch.release = undefined
-    inventory = undefined
-    return undefined
+    return withTimeout(mover.holders.scan(provider, terminal, target, changed), timeout, undefined)
   }
   let inventory: ReturnType<typeof scan> | undefined
-  const read = () => (inventory ??= scan())
+  const read = () =>
+    (inventory ??= scan().then((found) => (!found && counted && current() ? scan() : found)))
+  batch.prepare = (id) => (isPane(id) ? read() : undefined)
   const keys = counted ?? (await read())?.panes.map((pane) => pane.paneKey)
   if (!keys) {
     throw new Error('Cannot verify terminal session holders')
@@ -57,7 +47,8 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
     return !!row && !!terminal.limit?.(row, Date.now())
   }
   const chatsRunning = batch.running
-  batch.running = () => chatsRunning?.() || keys.some((key) => !limited(key))
+  batch.running = (ids) =>
+    chatsRunning?.(ids) || keys.some((key) => ids.has(prefix + key) && !limited(key))
   let room: ReturnType<typeof quotaCheck> | undefined
   const inspect = async (paneKey: string, starting?: boolean) => {
     const holders = (await read())?.snapshot
@@ -78,15 +69,8 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
     const identity = (source: string | null, dispatchId: string | null) => {
       const db = runtime.openedOrchestrationDb()
       const generation = dispatchId && db?.getDispatchContextById(dispatchId)?.consumer_generation
-      return JSON.stringify([
-        session.id,
-        pty.ptyId,
-        pty.worktreeId,
-        pty.incarnationId,
-        source,
-        dispatchId,
-        generation
-      ])
+      const origin = [session.id, pty.ptyId, pty.worktreeId, pty.incarnationId]
+      return JSON.stringify([...origin, source, dispatchId, generation])
     }
     if (limited(paneKey)) {
       if (pick.auto && !starting) {
@@ -102,18 +86,12 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
       }
       const key = identity(cut.source, cut.dispatchId)
       if (pick.auto) {
-        return {
-          key,
-          live: false,
-          run: async () => runtime.reconcileHydratedTerminalLimit(paneKey)
-        }
+        const run = async () => runtime.reconcileHydratedTerminalLimit(paneKey)
+        return { key, live: false, run }
       }
       const usable = await (room ??= quotaCheck(pick))
       const allowed = () => !!usable && usable(cut.source, cut.model, cut.group)
-      if (allowed()) {
-        return { key, live: false, run: () => cut.run(allowed) }
-      }
-      return
+      return allowed() ? { key, live: false, run: () => cut.run(allowed) } : undefined
     }
     const move = await inspectManualPaneMove({
       runtime,
@@ -122,7 +100,7 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
       pane,
       holders,
       target,
-      deadline: Date.now() + TERMINAL_LIMIT_FOLLOWUP_TIMEOUT_MS,
+      deadline: Date.now() + timeout,
       isCurrent: () => (starting ? pick.running() : current()) && !limited(paneKey)
     })
     if ('reason' in move) {

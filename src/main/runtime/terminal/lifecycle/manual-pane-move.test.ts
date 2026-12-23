@@ -264,6 +264,9 @@ it.each([
       const retry = claims.claim({ agent, providerSession: pane.session }, SECOND_PANE_KEY)
       expect(!!retry).toBe(scenario === 'reassigned before spawn')
     }
+    if (scenario === 'superseded') {
+      expect(commands).toEqual([`${agent} --resume ${SESSION_ID}`])
+    }
     if (scenario === 'failed create') {
       const claims = runtime['agentSessionResumeClaims']
       expect(claims.claim({ agent, providerSession: pane.session }, SECOND_PANE_KEY)).toBeNull()

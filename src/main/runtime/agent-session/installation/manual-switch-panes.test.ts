@@ -53,37 +53,36 @@ async function question({ settings, runtime }: ReturnType<typeof setup>, count: 
   return answer
 }
 
-it('retains a failed confirmation and continues only the remaining counted terminal once', async () => {
-  const fixture = setup(false)
-  const { panes, terminal, sent } = fixture
-  const answer = await question(fixture, 2)
-  panes.splice(0, 1, {
-    ...panes[0],
-    paneKey: 'new',
-    pty: makePty('new'),
-    session: { key: 'session_id', id: 'new' }
-  })
-  vi.spyOn(terminal, 'panes').mockRejectedValueOnce(new Error('inventory unavailable'))
-  expect(await answer()).toEqual({ action: 'none' })
-  expect(await answer()).toEqual({ action: 'admitted' })
-  expect(await answer()).toEqual({ action: 'none' })
-  await vi.waitFor(() => expect(sent).toEqual(['two/two/Continue']))
-})
-
-it('lists again for the next terminal after both workers share a failed listing', async () => {
-  const fixture = setup(false)
-  const { panes, terminal, sent } = fixture
-  panes.push({
-    ...panes[0],
-    paneKey: 'three',
-    pty: makePty('three'),
-    session: { key: 'session_id', id: 'three' }
-  })
-  const answer = await question(fixture, 3)
-  vi.spyOn(terminal, 'panes').mockRejectedValueOnce(new Error('inventory unavailable'))
-  expect(await answer()).toEqual({ action: 'admitted' })
-  await vi.waitFor(() => expect(sent).toEqual(['three/three/Continue']))
-})
+it.each([1, 2])(
+  'shares one retry across both panes after %i failed inventories',
+  async (failures) => {
+    const fixture = setup(false)
+    const { terminal, sent, runtime } = fixture
+    const answer = await question(fixture, 2)
+    const watch = runtime.watchPtyChanges
+    let listeners = 0
+    runtime.watchPtyChanges = (listener) => {
+      const off = watch(listener)
+      listeners++
+      return () => {
+        listeners--
+        off()
+      }
+    }
+    const list = terminal.panes
+    let scans = 0
+    terminal.panes = async () => {
+      if (++scans <= failures) {
+        throw new Error('inventory unavailable')
+      }
+      return list()
+    }
+    expect(await answer()).toEqual({ action: 'admitted' })
+    expect(await answer()).toEqual({ action: 'none' })
+    await vi.waitFor(() => expect({ scans, listeners }).toEqual({ scans: 2, listeners: 0 }))
+    expect(sent.sort()).toEqual(failures === 1 ? ['one/one/Continue', 'two/two/Continue'] : [])
+  }
+)
 
 it.each([
   [false, false],
@@ -113,11 +112,17 @@ it.each([
     vi.spyOn(runtime, 'manualPaneRestartRefusal').mockResolvedValue(null)
     const gate = Promise.withResolvers<void>()
     const starts: string[] = []
+    const continued: string[] = []
     const restart: typeof runtime.restartAgentPaneInPlace = async (id, args) => {
       starts.push(
         `${id}:${args.manualMove ? (args.manualMove.busy ? 'continue' : 'idle') : args.followupPrompt ? 'limit' : 'missing'}`
       )
       await gate.promise
+      if (id === '11') {
+        fixture.settings.automaticAccountSwitching = !enabled
+        args.assertBeforeFollowup?.()
+        continued.push(id)
+      }
       return { ok: true, ptyId: `new-${id}`, followupAccepted: Promise.resolve(true) }
     }
     vi.spyOn(runtime, 'restartAgentPaneInPlace').mockImplementation(restart)
@@ -154,6 +159,7 @@ it.each([
     fixture.settings.automaticAccountSwitching = enabled
     gate.resolve()
     await vi.waitFor(() => expect(starts).toHaveLength(12))
+    await vi.waitFor(() => expect(continued).toEqual(['11']))
     expect(starts).toContain('9:idle')
     expect(starts).toContain('10:continue')
     expect(starts.filter((entry) => entry.startsWith('11:'))).toEqual(['11:limit'])

@@ -157,7 +157,6 @@ export class AutomaticPaneMover {
               if (
                 (!worker?.dispatched && deadline !== undefined && now() >= deadline) ||
                 options?.canContinue?.() === false ||
-                !enabled() ||
                 !sameAccount()
               ) {
                 throw new Error('startup_followup_expired')
