@@ -61,14 +61,14 @@ it.each([1, 2])(
     const answer = await question(fixture, 2)
     const watch = runtime.watchPtyChanges
     let listeners = 0
-    runtime.watchPtyChanges = (listener) => {
+    vi.spyOn(runtime, 'watchPtyChanges').mockImplementation((listener) => {
       const off = watch(listener)
       listeners++
       return () => {
         listeners--
         off()
       }
-    }
+    })
     const list = terminal.panes
     let scans = 0
     terminal.panes = async () => {
