@@ -20,7 +20,7 @@ export async function discoverSessions(pick: Pick, batch: Batch, counted?: Map<s
 }
 
 export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]) {
-  const { runtime, adapter, route: target, provider, current, auto } = pick
+  const { runtime, adapter, route: target, provider, current } = pick
   const terminal = adapter?.terminal
   if (!terminal?.resumes || !terminal.paneForKey) {
     return
@@ -38,7 +38,13 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
       Date.now() + TERMINAL_LIMIT_FOLLOWUP_TIMEOUT_MS,
       Date.now
     )
-    return found.ok ? found.value : undefined
+    if (found.ok) {
+      return found.value
+    }
+    batch.release()
+    batch.release = undefined
+    inventory = undefined
+    return undefined
   }
   let inventory: ReturnType<typeof scan> | undefined
   const read = () => (inventory ??= scan())
@@ -53,7 +59,7 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
   const chatsRunning = batch.running
   batch.running = () => chatsRunning?.() || keys.some((key) => !limited(key))
   let room: ReturnType<typeof quotaCheck> | undefined
-  const inspect = async (paneKey: string) => {
+  const inspect = async (paneKey: string, starting?: boolean) => {
     const holders = (await read())?.snapshot
     if (!holders || !current()) {
       return
@@ -83,7 +89,7 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
       ])
     }
     if (limited(paneKey)) {
-      if (auto) {
+      if (pick.auto && !starting) {
         return
       }
       const { stoppedTerminals } = await import('./manual-switch-limited-agents')
@@ -95,6 +101,13 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
         return
       }
       const key = identity(cut.source, cut.dispatchId)
+      if (pick.auto) {
+        return {
+          key,
+          live: false,
+          run: async () => runtime.reconcileHydratedTerminalLimit(paneKey)
+        }
+      }
       const usable = await (room ??= quotaCheck(pick))
       const allowed = () => !!usable && usable(cut.source, cut.model, cut.group)
       if (allowed()) {
@@ -110,7 +123,7 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
       holders,
       target,
       deadline: Date.now() + TERMINAL_LIMIT_FOLLOWUP_TIMEOUT_MS,
-      isCurrent: () => current() && !limited(paneKey)
+      isCurrent: () => (starting ? pick.running() : current()) && !limited(paneKey)
     })
     if ('reason' in move) {
       return
@@ -118,6 +131,6 @@ export async function discoverPanes(pick: Pick, batch: Batch, counted?: string[]
     return { key: identity(move.source, move.dispatchId), live: true, run: move.move }
   }
   for (const key of keys) {
-    batch.rows.set(prefix + key, () => inspect(key))
+    batch.rows.set(prefix + key, (starting) => inspect(key, starting))
   }
 }

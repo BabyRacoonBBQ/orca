@@ -70,9 +70,29 @@ it('retains a failed confirmation and continues only the remaining counted termi
   await vi.waitFor(() => expect(sent).toEqual(['two/two/Continue']))
 })
 
-it.each([false, true])(
-  'checks each queued terminal at its own start with automatic switching %s',
-  async (auto) => {
+it('lists again for the next terminal after both workers share a failed listing', async () => {
+  const fixture = setup(false)
+  const { panes, terminal, sent } = fixture
+  panes.push({
+    ...panes[0],
+    paneKey: 'three',
+    pty: makePty('three'),
+    session: { key: 'session_id', id: 'three' }
+  })
+  const answer = await question(fixture, 3)
+  vi.spyOn(terminal, 'panes').mockRejectedValueOnce(new Error('inventory unavailable'))
+  expect(await answer()).toEqual({ action: 'admitted' })
+  await vi.waitFor(() => expect(sent).toEqual(['three/three/Continue']))
+})
+
+it.each([
+  [false, false],
+  [true, true],
+  [false, true],
+  [true, false]
+])(
+  'recovers a waiting terminal once with automatic switching %s then %s',
+  async (auto, enabled) => {
     const fixture = setup(auto)
     const { runtime, panes } = fixture
     const ids = Array.from({ length: 12 }, (_, i) => String(i))
@@ -95,14 +115,15 @@ it.each([false, true])(
     const starts: string[] = []
     const restart: typeof runtime.restartAgentPaneInPlace = async (id, args) => {
       starts.push(
-        `${id}:${args.manualMove ? (args.manualMove.busy ? 'continue' : 'idle') : 'limit'}`
+        `${id}:${args.manualMove ? (args.manualMove.busy ? 'continue' : 'idle') : args.followupPrompt ? 'limit' : 'missing'}`
       )
       await gate.promise
       return { ok: true, ptyId: `new-${id}`, followupAccepted: Promise.resolve(true) }
     }
     vi.spyOn(runtime, 'restartAgentPaneInPlace').mockImplementation(restart)
     runtime.getAutomaticSwitchRuntime().paneMover = new AutomaticPaneMover({
-      isSwitchingEnabled: () => auto,
+      isSwitchingEnabled: () => fixture.settings.automaticAccountSwitching,
+      continuesAfterUsageLimit: () => true,
       phaseOf,
       capturePaneRestartWorker: (pane) => runtime.capturePaneRestartWorker(pane),
       restartRefusalBeforeStop: () => null,
@@ -111,6 +132,7 @@ it.each([false, true])(
     const answer = await question(fixture, 12)
     expect(await answer()).toEqual({ action: 'admitted' })
     await vi.waitFor(() => expect(starts).toHaveLength(2))
+    const stoppedAt = Date.now()
     working.clear()
     working.add(panes[10].paneKey)
     vi.mocked(runtime.agentTransitions.latestRow).mockImplementation((key) =>
@@ -121,17 +143,20 @@ it.each([false, true])(
             mainAgent: {
               state: 'done',
               outcome: 'failure',
-              stateStartedAt: Date.now(),
+              stateStartedAt: stoppedAt,
               failure: { error: 'usage_limit_exceeded' }
             }
           })
         : null
     )
+    fixture.terminal.warm = async () => true
+    runtime.reconcileHydratedTerminalLimit(panes[11].paneKey)
+    fixture.settings.automaticAccountSwitching = enabled
     gate.resolve()
-    await vi.waitFor(() => expect(starts).toHaveLength(auto ? 11 : 12))
+    await vi.waitFor(() => expect(starts).toHaveLength(12))
     expect(starts).toContain('9:idle')
     expect(starts).toContain('10:continue')
-    expect(starts.includes('11:limit')).toBe(!auto)
+    expect(starts.filter((entry) => entry.startsWith('11:'))).toEqual(['11:limit'])
     expect(await answer()).toEqual({ action: 'none' })
   }
 )
