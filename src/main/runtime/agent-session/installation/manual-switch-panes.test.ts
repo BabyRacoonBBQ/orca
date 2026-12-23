@@ -119,6 +119,7 @@ it.each([
       )
       await gate.promise
       if (id === '11') {
+        panes[11] = { ...panes[11], pty: makePty('new-11') }
         fixture.settings.automaticAccountSwitching = !enabled
         args.assertBeforeFollowup?.()
         continued.push(id)
